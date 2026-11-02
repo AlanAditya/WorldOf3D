@@ -1321,6 +1321,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				AI/drishti.cpp,
+				AI/KittiPipeline.cpp,
 				Algos/graph_visualiser.cpp,
 				Algos/graph_visualiserV2.cpp,
 				Algos/linked_list_sum.cpp,

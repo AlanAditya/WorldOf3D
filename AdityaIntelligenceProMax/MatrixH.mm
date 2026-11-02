@@ -12782,6 +12782,7 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 #include "AI/Tracking.h"
 #include "AI/Optimizers.h"
 #include "AI/RangeProjection.h"   // SalsaNext (MLX), macOS only
+#include "AI/KittiPipeline.cpp"    // kitti::Pipeline: the same pipeline on matrix (MLX), macOS only
 
 @interface Intelligence : NSObject
 {
@@ -12848,6 +12849,7 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 -(void) depth_streamer;
 #if !TARGET_OS_IPHONE
 -(void) kitti_replay;
+-(void) kitti_replay_matrix;
 -(void) salsa_reciver;
 #endif
 -(void) depth_sender;
@@ -14001,6 +14003,8 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
     return m;
 }
 
+// The standard kitti_replay, on the std::vector path (AI/RangeProjection.h, FoveatedGrid.h,
+// BoundingBoxes.h); kitti_replay_matrix below is the same applet on kitti::Pipeline (matrix).
 // Replays a SemanticKITTI sequence through SalsaNext (MLX, AI/SalsaNext.h): each scan -> range image
 // -> network -> one class per point -> the foveated 2.5D grid (AI/FoveatedGrid.h: 5 cm cells near,
 // 40 cm far, each with min/max height and the most important class). Draws the grid as one tile per
@@ -14504,6 +14508,517 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
 
             if (new_frame) std::cout << "kitti_replay: " << boxes.size() << " " << d.name << " boxes, " << box_ms << " ms\n";
         }
+    } withFPS:60 onQueue:queue];
+}
+#endif
+
+#if !TARGET_OS_IPHONE
+// kitti_replay on matrix: the same player, panel, legend and boxes as kitti_replay (the standard one,
+// on the std::vector path of AI/RangeProjection.h, FoveatedGrid.h, BoundingBoxes.h), but every scan
+// goes through kitti::Pipeline (AI/KittiPipeline.cpp): a matrix graph rebuilt at the scan's size,
+// load -> project -> SalsaNext -> label -> the grid's two kernels -> detect. The point cloud's
+// positions and colours are matrix ops too; the tiles are still a loop over the grid's cells
+// (compacting them into a mesh needs cumsum). Ground truth goes through the same grid and detectors
+// (Pipeline::load_classes, groups, truth_scores). Same paths as kitti_replay: kSequence, kModel.
+-(void) kitti_replay_matrix {
+    static const std::string kSequence = "/Users/adityadude/Documents/C++XCODE/datasets/SemanticKITTI/dataset/sequences/08";
+    static const std::string kModel = "/Users/adityadude/Documents/C++XCODE/pretrained/salsanext.safetensors";
+
+    std::shared_ptr<kitti::Sequence> seq;
+    std::shared_ptr<kitti::Pipeline> pipe;
+    try {
+        seq = std::make_shared<kitti::Sequence>(kSequence);
+        pipe = std::make_shared<kitti::Pipeline>(std::make_shared<ai::SalsaNext>(kModel));
+    } catch (const std::exception& e) {
+        NSLog(@"kitti_replay_matrix: %s", e.what());
+        return;
+    }
+    if (seq->size() == 0) { NSLog(@"kitti_replay_matrix: no scans in %s", kSequence.c_str()); return; }
+    NSLog(@"kitti_replay_matrix: %zu scans, labels %s", seq->size(), seq->has_labels() ? "yes" : "no");
+    std::shared_ptr<ai::SalsaNext> net = pipe->net;
+
+    auto viewer = std::make_shared<Viewer>();
+    auto cloud = std::make_shared<PointCloudController>("KITTI");
+    auto tiles = std::make_shared<TriangleMeshController>("Foveated grid");
+    viewer->nodes.push_back(cloud->node);
+    viewer->nodes.push_back(tiles->node);
+    pRender->viewers.push_back(viewer);
+
+    // Everything below runs on this queue: the playback loop, the panel's controls, the pipeline.
+    dispatch_queue_t queue = dispatch_queue_create("com.engine.kitti_replay_matrix", DISPATCH_QUEUE_SERIAL);
+    SliderGroup ui(self, queue);
+    ui.section(@"Playback");
+    matrix playing = ui.toggle(@"Play", true);
+    matrix frame   = ui.slider_int(@"Frame", 0, (int)seq->size() - 1, 0);
+    matrix fps     = ui.slider(@"Frames per second", 1.0f, 20.0f, 10.0f);
+
+    // Metrics panel, as kitti_replay's: the map's memory against uniform 5 cm maps of the same
+    // 200 m x 200 m, and the 3-group accuracy per resolution ring.
+    AppletPanel* panel = self.appletPanel;
+    NSString* const kScanTitle = @"Raw scan (x, y, z, remission)";
+    NSString* const kOccupiedTitle = @"Occupied cells";
+    NSString* const kIoUTitle = @"IoU terrain / static / dynamic";
+    NSString* const kScoredTitle = @"Scans scored";
+    NSMutableArray<NSString*>* ring_titles = [NSMutableArray array];
+    {
+        const foveated::Grid& g = pipe->layout;
+        const double fov_mb = g.bytes() / 1e6;
+        const double uni25_mb = g.uniform_cell_count() * sizeof(foveated::Cell) / 1e6;
+        const double uni3d_gb = g.uniform_cell_count() * (10.0 / g.rings().front().cell) / 1e9;   // 10 m tall, 1 byte per voxel
+        [panel addSectionWithTitle:@"Memory: this map vs uniform 5 cm maps (200 m x 200 m)"];
+        [panel addReadoutWithTitle:@"Foveated 2.5D grid (this map)" value:[NSString stringWithFormat:@"%.2f MB", fov_mb]];
+        [panel addReadoutWithTitle:@"Uniform 2.5D grid"
+                             value:[NSString stringWithFormat:@"%.0f MB · %.0fx", uni25_mb, uni25_mb / fov_mb]];
+        [panel addReadoutWithTitle:@"Uniform 3D voxels (10 m tall)"
+                             value:[NSString stringWithFormat:@"%.2f GB · %.0fx", uni3d_gb, uni3d_gb * 1e3 / fov_mb]];
+        [panel addReadoutWithTitle:kOccupiedTitle value:[NSString stringWithFormat:@"– / %zu", g.cell_count()]];
+        [panel addReadoutWithTitle:kScanTitle value:@"–"];
+
+        [panel addSectionWithTitle:@"Accuracy (terrain / static / dynamic) per ring"];
+        float inner = 0;
+        for (const auto& r : g.rings()) {
+            NSString* t = [NSString stringWithFormat:@"%.0f-%.0f m · %.0f cm cells", inner, r.half, r.cell * 100];
+            [ring_titles addObject:t];
+            [panel addReadoutWithTitle:t value:@"–"];
+            inner = r.half;
+        }
+        [panel addReadoutWithTitle:kIoUTitle value:@"–"];
+        [panel addReadoutWithTitle:kScoredTitle value:@"0"];
+    }
+    NSArray<NSString*>* const kRingTitles = [ring_titles copy];
+    ui.section(@"Colours");
+    matrix by_class = ui.toggle(@"By class (off: terrain / static / dynamic)", false);
+    matrix truth    = ui.toggle(@"Show ground truth", false);
+    ui.section(@"Show");
+    matrix show_grid   = ui.toggle(@"2.5D grid (5 cm near, 40 cm far)", true);
+    matrix show_points = ui.toggle(@"Points", false);
+
+    // What's drawn for each of the pipeline's detectors (pipe->detectors[k] <-> views[k]: cars,
+    // people). While a toggle is off its detector doesn't run and its nodes aren't in the viewer.
+    struct DetectorView {
+        std::string name;                     // label prefix, e.g. "CAR"
+        int cls;                              // SalsaNext class, for the legend
+        float still_speed;                    // m/s; slower reads as `still_text`
+        std::string still_text;
+        simd_float4 text_rgba;
+        std::shared_ptr<WireBoxController> boxes;
+        std::shared_ptr<LabelController> labels;
+        matrix toggle;
+        float shown = -1;                     // toggle value last pass
+        int tracked_frame = -1;               // last scan fed to the tracker
+        float tracked_truth = -1;             // the boxes' source (prediction / truth) it saw
+    };
+    // Cars under 1.5 m/s (~5 km/h) are "stopped" (parked cars jitter up to ~1 m/s); people under
+    // 0.4 m/s are "standing". See kitti_replay.
+    std::vector<std::shared_ptr<DetectorView>> views = {
+        std::make_shared<DetectorView>(DetectorView{"CAR", 1, 1.5f, "STOPPED", {0.72f, 0.93f, 1.0f, 1.0f},
+            std::make_shared<WireBoxController>("Car boxes"),
+            std::make_shared<LabelController>("Car labels"),
+            ui.toggle(@"Car boxes", true)}),
+        std::make_shared<DetectorView>(DetectorView{"PERSON", 6, 0.4f, "STANDING", {1.0f, 0.86f, 0.55f, 1.0f},
+            std::make_shared<WireBoxController>("Person boxes", simd_float4{1.0f, 0.86f, 0.55f, 1.0f}, simd_float4{1.0f, 0.55f, 0.15f, 0.28f}),
+            std::make_shared<LabelController>("Person labels"),
+            ui.toggle(@"Pedestrian boxes", true)}),
+    };
+    for (size_t k = 0; k < views.size(); ++k) {
+        if (k >= pipe->detectors.size() || pipe->detectors[k].cls != views[k]->cls) {
+            NSLog(@"kitti_replay_matrix: the pipeline's detectors don't match the views");
+            return;
+        }
+    }
+    // viewer->nodes is read on main, so edit it there; the controllers' update()/clear() go
+    // through the main queue too, which keeps them in order.
+    auto show_in_viewer = [viewer](std::vector<GeoNodeImpl> nodes, bool on) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            auto& v = viewer->nodes;
+            for (const GeoNodeImpl& nd : nodes) {
+                auto it = std::find(v.begin(), v.end(), nd);
+                if (on && it == v.end()) v.push_back(nd);
+                if (!on && it != v.end()) v.erase(it);
+            }
+        });
+    };
+    auto show_nodes = [show_in_viewer](const DetectorView& d, bool on) { show_in_viewer({d.boxes->node, d.labels->node}, on); };
+
+    // Our car (the one carrying the LiDAR), as in kitti_replay: a VW Passat wagon, ~4.8 x 1.8 x 1.5 m,
+    // the HDL-64 1.73 m above the road about 2 m behind the front bumper.
+    matrix show_ego = ui.toggle(@"Our car", true);
+    auto ego = std::make_shared<BoxModelController>("Our car");
+    {
+        const float ground = -1.73f, cx = -0.4f;
+        struct Part { float x, y, z, l, w, h; simd_float4 rgba; };
+        const simd_float4 body = {0.10f, 0.13f, 0.17f, 1}, glass = {0.16f, 0.24f, 0.31f, 1};
+        const simd_float4 tyre = {0.04f, 0.04f, 0.05f, 1}, sensor = {0.72f, 0.93f, 1.0f, 1};
+        const std::vector<Part> parts = {
+            {cx,          0,     ground + 0.65f, 4.8f, 1.8f,  0.70f, body},    // body, 0.3 m clearance
+            {cx - 0.25f,  0,     ground + 1.25f, 2.6f, 1.6f,  0.50f, glass},   // cabin, roof at -0.23 m
+            {cx + 1.40f,  0.8f,  ground + 0.33f, 0.66f, 0.24f, 0.66f, tyre},   // wheels
+            {cx + 1.40f, -0.8f,  ground + 0.33f, 0.66f, 0.24f, 0.66f, tyre},
+            {cx - 1.40f,  0.8f,  ground + 0.33f, 0.66f, 0.24f, 0.66f, tyre},
+            {cx - 1.40f, -0.8f,  ground + 0.33f, 0.66f, 0.24f, 0.66f, tyre},
+            {0,           0,     -0.12f,         0.2f, 0.2f,  0.2f, sensor},   // the LiDAR, at the origin
+        };
+        matrix transforms = matrix::withShape({(size_m)parts.size(), 4, 4}, dtype::Float);
+        matrix colours = matrix::withShape({(size_m)parts.size(), 1, 4}, dtype::Float);
+        transforms.begin_refcount();
+        colours.begin_refcount();
+        for (size_t k = 0; k < parts.size(); ++k) {
+            const Part& p = parts[k];
+            bbox::Box b;
+            b.cx = p.x; b.cy = p.y; b.cz = p.z; b.length = p.l; b.width = p.w; b.height = p.h;
+            transforms.SIMD_MAT((int)k) = kitti_box_to_view(b);
+            std::memcpy((float*)colours.buffer + k * 4, &p.rgba, sizeof(float) * 4);
+        }
+        ego->set(transforms, colours);
+    }
+    auto ego_shown = std::make_shared<float>(-1.0f);
+
+    // Group colours for the tiles and points (unknown, terrain, static, dynamic); the legend reads
+    // them too, so it can't disagree with the scene.
+    static const float kGroupRGB[4][3] = {{0.35f, 0.35f, 0.35f}, {0.30f, 0.75f, 0.35f}, {0.40f, 0.55f, 0.95f}, {1.0f, 0.30f, 0.20f}};
+
+    // The colour legend over the renderer: what's on screen right now. Rebuilt only when By class
+    // or a box / car toggle changes.
+    AppletToolbar* toolbar = self.appletToolbar;
+    auto legend_key = std::make_shared<int>(-1);
+    auto update_legend = [toolbar, net, views](bool by_class, bool ego_on) {
+        NSMutableArray<AppletLegendEntry*>* e = [NSMutableArray array];
+        if (by_class) {
+            [e addObject:[AppletLegendEntry sectionWithTitle:@"Map and points: SemanticKITTI class"]];
+            for (int c = 0; c < net->classes && c < (int)net->class_names.size(); ++c) {
+                const float* rgb = &net->class_colors[c * 3];
+                [e addObject:[AppletLegendEntry fillWithLabel:[NSString stringWithUTF8String:net->class_names[c].c_str()]
+                                                          red:rgb[0] green:rgb[1] blue:rgb[2]]];
+            }
+        } else {
+            [e addObject:[AppletLegendEntry sectionWithTitle:@"Map and points"]];
+            NSString* names[4] = {@"Unlabelled", @"Terrain: road, sidewalk, grass", @"Static: building, pole, plant",
+                                  @"Dynamic: vehicle, person, rider"};
+            for (int g : {1, 2, 3, 0}) {
+                [e addObject:[AppletLegendEntry fillWithLabel:names[g] red:kGroupRGB[g][0] green:kGroupRGB[g][1] blue:kGroupRGB[g][2]]];
+            }
+        }
+        [e addObject:[AppletLegendEntry noteWithText:@"Brighter tile = taller (the cell's highest point)"]];
+
+        bool any_object = ego_on;
+        for (const auto& d : views) any_object |= *(float*)d->toggle.buffer > 0.5f;
+        if (any_object) [e addObject:[AppletLegendEntry sectionWithTitle:@"Objects"]];
+        for (const auto& d : views) {
+            if (*(float*)d->toggle.buffer <= 0.5f) continue;
+            NSString* what = d->cls == 6 ? @"Pedestrian box, with speed" : @"Car box, with speed";
+            [e addObject:[AppletLegendEntry outlineWithLabel:what red:d->text_rgba.x green:d->text_rgba.y blue:d->text_rgba.z]];
+        }
+        if (ego_on) [e addObject:[AppletLegendEntry fillWithLabel:@"Our car (the LiDAR on its roof)" red:0.16f green:0.24f blue:0.31f]];
+        [toolbar setLegend:e];
+    };
+
+    // Chase view, no infinite grid (the foveated grid is the ground), as kitti_replay.
+    pRender->cam.lookAt(simd_make_float3(0, 6.0f, 12.0f), simd_make_float3(0, -1.73f, -8.0f));
+    for (AppletToolbarItem* item in self.appletToolbar.items) {
+        if ([item.title isEqualToString:@"Infinite Grid"]) [self.appletToolbar setItem:item on:NO];
+    }
+
+    struct State {
+        kitti::Frame fr;                                  // the current scan, through the pipeline
+        matrix truth_cls;                                 // [N] Int32 ground-truth classes
+        bool has_truth = false;                           // `truth_cls` is this scan's
+        matrix cells;                                     // the grid on screen ([G, 5], Pipeline::grid)
+        int cells_frame = -1;                             // ... of this scan
+        int cells_truth = -1;                             // ... from the ground truth (1) or the prediction (0)
+        int frame = -1;
+        float by_class = -1, truth = -1, show_grid = -1, show_points = -1;
+        double last_advance = 0;
+        // Accuracy on the groups, over every frame shown since the last reset.
+        uint64_t inter[4] = {}, uni[4] = {};
+        uint64_t band_ok[4] = {}, band_n[4] = {};         // per grid ring: 0-10, 10-20, 20-40, 40-100 m
+        int frames = 0;
+        double front_ms = 0, net_ms = 0;
+    };
+    auto st = std::make_shared<State>();
+    ui.button(@"Reset accuracy", ^{
+        std::fill(std::begin(st->inter), std::end(st->inter), 0);
+        std::fill(std::begin(st->uni), std::end(st->uni), 0);
+        std::fill(std::begin(st->band_ok), std::end(st->band_ok), 0);
+        std::fill(std::begin(st->band_n), std::end(st->band_n), 0);
+        st->frames = 0;
+        st->front_ms = st->net_ms = 0;
+    });
+
+    [self attachToGCDQueue:^{
+        using clock = std::chrono::steady_clock;
+        auto ms_since = [](clock::time_point t) { return std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t).count() / 1000.0; };
+
+        // --- playback: advance on the FPS clock, or follow the Frame slider ---
+        int f = *(int32_t*)frame.buffer;
+        double now = std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+        if (*(float*)playing.buffer > 0.5f && st->frame >= 0 &&
+            now - st->last_advance >= 1.0 / std::max(*(float*)fps.buffer, 1.0f)) {
+            f = (st->frame + 1) % (int)seq->size();
+            ui.set(frame, (float)f);
+            st->last_advance = now;
+        }
+        float bc = *(float*)by_class.buffer, gt = *(float*)truth.buffer;
+        float sg = *(float*)show_grid.buffer, sp = *(float*)show_points.buffer;
+        bool new_frame = f != st->frame;
+        bool detector_toggled = false;
+        for (const auto& d : views) detector_toggled |= *(float*)d->toggle.buffer != d->shown;
+        const float ego_on = *(float*)show_ego.buffer;
+        if (ego_on != *ego_shown) {                   // static: only attach / detach its nodes
+            show_in_viewer({ego->node}, ego_on > 0.5f);
+            *ego_shown = ego_on;
+        }
+        {
+            int key = (bc > 0.5f) | (ego_on > 0.5f) << 1;
+            for (size_t k = 0; k < views.size(); ++k) key |= (*(float*)views[k]->toggle.buffer > 0.5f) << (2 + k);
+            if (key != *legend_key) {
+                update_legend(bc > 0.5f, ego_on > 0.5f);
+                *legend_key = key;
+            }
+        }
+        if (!new_frame && bc == st->by_class && gt == st->truth && sg == st->show_grid && sp == st->show_points &&
+            !detector_toggled) return;
+
+        // --- a new scan: load -> project -> SalsaNext -> class per point ---
+        if (new_frame) {
+            kitti::Frame fr;
+            fr.points = kitti::Pipeline::load(*seq, (size_t)f);
+            fr.n = fr.points.shape()[0];
+            auto t0 = clock::now();
+            pipe->project(fr);
+            matrix::eval(fr.image);
+            double front_ms = ms_since(t0);
+            t0 = clock::now();
+            pipe->infer(fr);
+            double net_ms = ms_since(t0);
+            pipe->label(fr);
+            matrix::eval(fr.cls);
+            st->fr = fr;
+            st->has_truth = false;
+            if (seq->has_labels()) {
+                st->truth_cls = kitti::Pipeline::load_classes(*seq, (size_t)f);
+                st->has_truth = st->truth_cls.shape()[0] == fr.n;
+            }
+            st->frame = f;
+
+            if (st->has_truth) {
+                const int32_t* pc = (const int32_t*)st->fr.cls.buffer;
+                const int32_t* tc = (const int32_t*)st->truth_cls.buffer;
+                const float* xyzr = (const float*)st->fr.points.buffer;
+                const auto& rings = pipe->layout.rings();
+                for (size_m i = 0; i < fr.n; ++i) {
+                    int t = (int)kitti::group_of(tc[i]);
+                    if (t == 0) continue;                                     // unlabelled: not scored
+                    int p = (int)kitti::group_of(pc[i]);
+                    for (int g = 1; g < 4; ++g) {
+                        st->inter[g] += (p == g && t == g);
+                        st->uni[g] += (p == g || t == g);
+                    }
+                    // Scored per resolution ring of the grid (square rings: max(|x|, |y|)).
+                    float d = std::max(std::fabs(xyzr[i * 4]), std::fabs(xyzr[i * 4 + 1]));
+                    for (int b = 0; b < (int)rings.size() && b < 4; ++b) {
+                        if (d >= rings[b].half) continue;
+                        st->band_ok[b] += (p == t);
+                        st->band_n[b]++;
+                        break;
+                    }
+                }
+            }
+            st->frames++;
+            st->front_ms += front_ms;
+            st->net_ms += net_ms;
+            std::cout << "kitti_replay_matrix: scan " << f << ", " << fr.n << " points, front end "
+                      << front_ms << " ms, network " << net_ms << " ms\n";
+            auto iou = [&](int g) { return st->uni[g] ? 100.0 * st->inter[g] / st->uni[g] : 0.0; };
+            auto acc = [&](int b) { return st->band_n[b] ? 100.0 * st->band_ok[b] / st->band_n[b] : 0.0; };
+            if (st->frames % 50 == 0 && st->band_n[0] + st->band_n[1] + st->band_n[2] + st->band_n[3] > 0) {
+                std::cout << "kitti_replay_matrix: over " << st->frames << " scans - IoU terrain " << iou(1) << "%, static "
+                          << iou(2) << "%, dynamic " << iou(3) << "% | accuracy 0-10 m " << acc(0) << "%, 10-20 m "
+                          << acc(1) << "%, 20-40 m " << acc(2) << "%, 40-100 m " << acc(3) << "% | avg front end "
+                          << st->front_ms / st->frames << " ms, network " << st->net_ms / st->frames << " ms\n";
+            }
+
+            // --- the metrics panel: live memory, and accuracy since the last reset ---
+            auto pct = [](double v, uint64_t n) { return n ? [NSString stringWithFormat:@"%.1f %%", v] : @"–"; };
+            [panel setText:[NSString stringWithFormat:@"%.2f MB", fr.n * 16 / 1e6] forReadoutTitled:kScanTitle];
+            [panel setText:pct(acc(0), st->band_n[0]) forReadoutTitled:kRingTitles[0]];
+            [panel setText:pct(acc(1), st->band_n[1]) forReadoutTitled:kRingTitles[1]];
+            [panel setText:pct(acc(2), st->band_n[2]) forReadoutTitled:kRingTitles[2]];
+            [panel setText:pct(acc(3), st->band_n[3]) forReadoutTitled:kRingTitles[3]];
+            [panel setText:st->uni[1] ? [NSString stringWithFormat:@"%.0f / %.0f / %.0f %%", iou(1), iou(2), iou(3)] : @"–"
+          forReadoutTitled:kIoUTitle];
+            [panel setText:[NSString stringWithFormat:@"%d", st->frames] forReadoutTitled:kScoredTitle];
+        }
+        st->by_class = bc;
+        st->truth = gt;
+        st->show_grid = sg;
+        st->show_points = sp;
+
+        // --- colours: group (terrain / static / dynamic) or SemanticKITTI class, of the prediction
+        // or the ground truth ---
+        const size_m n = st->fr.n;
+        const bool show_truth = gt > 0.5f && st->has_truth;
+        const matrix& cls = show_truth ? st->truth_cls : st->fr.cls;            // [N] Int32
+        auto rgb_of = [&](int c) { return bc > 0.5f ? &net->class_colors[c * 3] : kGroupRGB[(int)kitti::group_of(c)]; };
+
+        // KITTI is x forward / y left / z up; the viewer is y up, looking down -z.
+        auto to_view = [](const float* p, float* out) { out[0] = -p[1]; out[1] = p[2]; out[2] = -p[0]; };
+
+        // --- the 2.5D grid (Pipeline::grid, run again only for a new scan or the other labels), one
+        // tile per occupied cell at its highest point ---
+        if (sg > 0.5f) {
+            auto t0 = clock::now();
+            bool rebinned = false;
+            if (st->cells_frame != f || st->cells_truth != (int)show_truth) {
+                kitti::Frame g;
+                g.n = n;
+                g.points = st->fr.points;
+                g.cls = cls;
+                g.group = show_truth ? pipe->groups(st->truth_cls) : st->fr.group;
+                pipe->grid(g);
+                matrix::eval(g.cells);
+                st->cells = g.cells;
+                st->cells_frame = f;
+                st->cells_truth = (int)show_truth;
+                rebinned = true;
+            }
+            double bin_ms = ms_since(t0);
+            t0 = clock::now();
+            const size_m G = (size_m)pipe->layout.cell_count();
+            const float* cl = (const float*)st->cells.buffer;
+            size_m occupied = 0;
+            for (size_m i = 0; i < G; ++i) occupied += cl[i * 5 + 2] != 0;
+            if (occupied > 0) {
+                matrix verts = matrix::withShape({occupied * 4, 3}, dtype::Float);
+                matrix vcols = matrix::withShape({occupied * 4, 4}, dtype::Float);
+                matrix idx = matrix::withShape({occupied * 6}, dtype::UInt32);
+                verts.begin_refcount(); vcols.begin_refcount(); idx.begin_refcount();
+                float* V = (float*)verts.buffer;
+                float* C = (float*)vcols.buffer;
+                uint32_t* I = (uint32_t*)idx.buffer;
+                uint32_t t = 0;
+                for (size_m i = 0; i < G; ++i) {
+                    const float* c = cl + i * 5;           // zmin, zmax, count, group, class
+                    if (c[2] == 0) continue;
+                    float x0, y0, s;
+                    pipe->layout.cell_bounds(i, x0, y0, s);
+                    const float inset = s * 0.1f * 0.5f;   // foveated::tiles' gap, so the cells stay visible
+                    const float xa = x0 + inset, xb = x0 + s - inset, ya = y0 + inset, yb = y0 + s - inset;
+                    const float corners[12] = {xa, ya, c[1], xb, ya, c[1], xb, yb, c[1], xa, yb, c[1]};
+                    // Taller cells brighter, so height reads at a glance (the sensor is 1.73 m above the road).
+                    const float* rgb = rgb_of((int)c[4]);
+                    const float shade = 0.55f + 0.45f * std::clamp((c[1] + 1.73f) / 3.0f, 0.0f, 1.0f);
+                    for (int v = 0; v < 4; ++v) {
+                        to_view(corners + v * 3, V + (t * 4 + v) * 3);
+                        float* o = C + (t * 4 + v) * 4;
+                        o[0] = rgb[0] * shade; o[1] = rgb[1] * shade; o[2] = rgb[2] * shade; o[3] = 1.0f;
+                    }
+                    const uint32_t base = t * 4, tri[6] = {base, base + 1, base + 2, base, base + 2, base + 3};
+                    std::memcpy(I + t * 6, tri, sizeof(tri));
+                    ++t;
+                }
+                tiles->update(verts, vcols, idx);
+            } else {
+                tiles->clear();
+            }
+            if (rebinned) {
+                std::cout << "kitti_replay_matrix: grid " << occupied << " occupied cells, binning " << bin_ms
+                          << " ms, tiles " << ms_since(t0) << " ms\n";
+                [panel setText:[NSString stringWithFormat:@"%zu / %zu (%.1f %%)", (size_t)occupied, pipe->layout.cell_count(),
+                                   100.0 * occupied / pipe->layout.cell_count()]
+              forReadoutTitled:kOccupiedTitle];
+            }
+        } else {
+            tiles->clear();
+        }
+
+        // --- the labelled points: positions in the viewer's axes and a colour per class, as ops ---
+        if (sp > 0.5f) {
+            const int C = net->classes;
+            matrix table = matrix::withShape({(size_m)C, 4}, dtype::Float);   // class -> RGBA
+            table.begin_refcount();
+            for (int c = 0; c < C; ++c) {
+                const float* rgb = rgb_of(c);
+                float* o = (float*)table.buffer + c * 4;
+                o[0] = rgb[0]; o[1] = rgb[1]; o[2] = rgb[2]; o[3] = 1.0f;
+            }
+            matrix x = st->fr.points[R(), R(0, 1)], y = st->fr.points[R(), R(1, 2)], z = st->fr.points[R(), R(2, 3)];
+            matrix points = matrix::concat({y * -1.0f, z * 1.0f, x * -1.0f}, -1);          // [N, 3]
+            matrix colours = table.take(cls, 0);                                             // [N, 4]
+            matrix::eval(points, colours);
+            matrix::detach(points, colours);       // the renderer gets plain matrices, no graph
+            cloud->update(points, colours);
+        } else {
+            cloud->clear();
+        }
+
+        // --- per detector: a wireframe box around every object and a label with its tracked
+        // speed, or nothing at all while it's off. Pipeline::detect runs the detectors that need it
+        // this pass (a new scan, just turned on, or the other labels) and tracks them. ---
+        bool any = false;
+        for (size_t k = 0; k < views.size(); ++k) {
+            DetectorView& v = *views[k];
+            kitti::Detector& d = pipe->detectors[k];
+            d.enabled = false;
+            const float on = *(float*)v.toggle.buffer;
+            const bool toggled = on != v.shown;
+            v.shown = on;
+            if (on <= 0.5f) {
+                if (toggled) {                    // cleared once, when it goes off
+                    v.boxes->clear();
+                    v.labels->clear();
+                    show_nodes(v, false);
+                }
+                continue;
+            }
+            if (toggled) show_nodes(v, true);
+            // Same scan, same labels: its boxes and labels on screen are still right.
+            else if (!new_frame && gt == v.tracked_truth) continue;
+            // Tracks only over consecutive scans at 10 Hz: a jump, a scrub, turning it back on or
+            // switching between prediction and ground truth starts them over.
+            if (f != v.tracked_frame + 1 || gt != v.tracked_truth) d.tracker.reset();
+            d.enabled = true;
+            any = true;
+        }
+        if (!any) return;
+        auto t0 = clock::now();
+        matrix scores = show_truth ? pipe->truth_scores(st->truth_cls) : pipe->scores(st->fr);
+        pipe->detect(st->fr, scores, seq->pose((size_t)f), f * 0.1);
+        const double box_ms = ms_since(t0);
+        for (size_t k = 0; k < views.size(); ++k) {
+            DetectorView& v = *views[k];
+            const kitti::Detector& d = pipe->detectors[k];
+            if (!d.enabled) continue;
+            v.tracked_frame = f;
+            v.tracked_truth = gt;
+            const size_m nb = const_cast<matrix&>(d.boxes).shape()[0];
+            if (nb == 0) {
+                v.boxes->clear();
+                v.labels->clear();
+            } else {
+                matrix transforms = matrix::withShape({nb, 4, 4}, dtype::Float);
+                transforms.begin_refcount();
+                std::vector<simd_float3> anchors;
+                std::vector<std::string> texts;
+                for (size_m j = 0; j < nb; ++j) {
+                    const float* r = (const float*)d.boxes.buffer + j * kitti::BoxCols;
+                    bbox::Box b;
+                    b.cx = r[kitti::BoxCX]; b.cy = r[kitti::BoxCY]; b.cz = r[kitti::BoxCZ];
+                    b.length = r[kitti::BoxLength]; b.width = r[kitti::BoxWidth]; b.height = r[kitti::BoxHeight];
+                    b.yaw = r[kitti::BoxYaw];
+                    transforms.SIMD_MAT((int)j) = kitti_box_to_view(b);
+                    float top[3] = {b.cx, b.cy, b.cz + 0.5f * b.height}, a[3];
+                    to_view(top, a);
+                    anchors.push_back(simd_make_float3(a[0], a[1], a[2]));
+                    const float speed = r[kitti::BoxSpeed];
+                    texts.push_back(std::isnan(speed) ? v.name : v.name + " " + (speed < v.still_speed
+                        ? v.still_text : std::to_string((int)std::lround(speed * 3.6f)) + " KM/H"));
+                }
+                v.boxes->update(transforms);
+                v.labels->update(anchors, texts, v.text_rgba);
+            }
+            if (new_frame) std::cout << "kitti_replay_matrix: " << nb << " " << v.name << " boxes\n";
+        }
+        if (new_frame) std::cout << "kitti_replay_matrix: detect " << box_ms << " ms\n";
     } withFPS:60 onQueue:queue];
 }
 #endif
