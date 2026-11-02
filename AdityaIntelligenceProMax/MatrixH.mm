@@ -58,6 +58,7 @@ typedef uint16_t uint16;
 #include <mlx/mlx.h>
 #include <span>
 #import "matrix/matrix.h"
+#include "../tools/matrix_ops/pointwise_tests.h"
 #import "inputs/microphone.h"
 #import "inputs/ARSessionCapture.h"
 #import "inputs/GravitySensor.h"
@@ -16066,6 +16067,20 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
     g_c[0].eval_cpu();
     printf("grad sum(C(n, r)) w.r.t. n, CPU (expect [0 0]):\n");
     g_c[0].print();
+
+    pointwise_tests::run([](matrix& out) { out.tape->invalidate_pass(++global_epoch); },
+                         [](const matrix& out) -> uint32_t {
+                             if (auto* p = dynamic_cast<Arctan2Primitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<ArcsinPrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<FloorPrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<GreaterPrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<LessPrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<LogicalAndPrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<WherePrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<ArangePrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             if (auto* p = dynamic_cast<FullPrimitive*>(out.tape)) return p->collapsed_dims.dims;
+                             throw std::runtime_error("unexpected comparison test primitive");
+                         });
 }
 
 - (void) EXR {
