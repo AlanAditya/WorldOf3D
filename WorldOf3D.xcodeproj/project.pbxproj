@@ -6137,6 +6137,7 @@
 					/opt/homebrew/Cellar/opencv/5.0.0_10/include/opencv5/,
 					/opt/homebrew/include,
 					/opt/homebrew/Cellar/onedpl/2022.11.0/include,
+					"/Users/adityadude/Documents/C++XCODE/MEDIAPIPE_MLX_PORT/include",
 				);
 				INFOPLIST_KEY_NSCameraUsageDescription = "To use duh";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "To use duh";
@@ -6218,6 +6219,7 @@
 					/opt/homebrew/Cellar/opencv/5.0.0_10/include/opencv5/,
 					/opt/homebrew/include,
 					/opt/homebrew/Cellar/onedpl/2022.11.0/include,
+					"/Users/adityadude/Documents/C++XCODE/MEDIAPIPE_MLX_PORT/include",
 				);
 				INFOPLIST_KEY_NSCameraUsageDescription = "To use duh";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "To use duh";

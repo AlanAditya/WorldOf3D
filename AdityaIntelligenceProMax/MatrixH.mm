@@ -85,6 +85,12 @@ typedef uint16_t uint16;
 #include "SOPs/PlotterViewer.h"
 #include "SOPs/GraphViewer.cpp"
 #include "SOPs/Comp.cpp"
+#include "SOPs/ColourAmplification.h"
+#if !TARGET_OS_IPHONE
+#include "Inference/MlxpipeFace.h"
+#endif
+#include "SOPs/Pulse/PulseVersions.h"
+#include "SOPs/Pulse/PulseSynthetic.h"
 //#include "FaceLandmarkWrapper.h"
 //#include <mediapipe/mediapipe/framework/calculator_graph.h>
 
@@ -7374,6 +7380,7 @@ enum class CAM {
     AVCaptureDeviceInput* mCaptureDeviceInput;
     AVCaptureVideoDataOutput* mCaptureVideoDataOutput;
     NSCondition* mHasNewFrame;
+    CMTime mCurrentFrameTime;
     CVMetalTextureCacheRef mTextureCache;
 
 #if TARGET_OS_IPHONE
@@ -7411,6 +7418,8 @@ enum class CAM {
 -(void) read:(MatrixH<3, uint8_t>&) frame;
 -(void) read_cpu:(matrix&) out_frame;
 -(void) read_metal:(matrix&) out_frame;
+// Same read, with the timestamp belonging to the retained frame (not the polling timer).
+-(BOOL) read_metal:(matrix&) out_frame timestamp:(CMTime*)timestamp;
 -(void) stopCap;
 @end
 
@@ -7422,6 +7431,8 @@ enum class CAM {
 
 - (id)initWithCam:(int)CamNo disparity:(BOOL)disparity {
     self = [super init];
+    mHasNewFrame = [[NSCondition alloc] init];
+    mCurrentFrameTime = kCMTimeInvalid;
 #if TARGET_OS_IPHONE
     _useDisparity = disparity;
 #endif
@@ -7623,7 +7634,6 @@ enum class CAM {
     mHasNewDepthFrame =  [[NSCondition alloc] init];
 #endif
     [mCaptureSession startRunning];
-    mHasNewFrame =  [[NSCondition alloc] init];
     return self;
 }
 
@@ -7637,6 +7647,7 @@ enum class CAM {
     [mHasNewFrame lock];
     CVBufferRelease(mCurrentimageBuffer);
     mCurrentimageBuffer = imageBuffer;
+    mCurrentFrameTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
     [mHasNewFrame broadcast];
     [mHasNewFrame unlock];
 }
@@ -8010,6 +8021,10 @@ enum class CAM {
 }
 
 -(void) read_metal:(matrix&) frame {
+    [self read_metal:frame timestamp:nullptr];
+}
+
+-(BOOL) read_metal:(matrix&) frame timestamp:(CMTime*)timestamp {
     [mHasNewFrame lock];
     if (mGrabbedPixels) {
         CVBufferRelease(mGrabbedPixels);
@@ -8018,9 +8033,10 @@ enum class CAM {
     // Loadframes from camera without waiting for new one just retake the old one
     if (mCurrentimageBuffer) {
         mGrabbedPixels = CVBufferRetain(mCurrentimageBuffer);
+        if (timestamp) *timestamp = mCurrentFrameTime;
     }
     [mHasNewFrame unlock];
-    if (! mGrabbedPixels ) {return;}
+    if (! mGrabbedPixels ) {return NO;}
     
     size_t height =  CVPixelBufferGetHeight(mGrabbedPixels);
     size_t width = CVPixelBufferGetWidth(mGrabbedPixels);
@@ -8076,6 +8092,7 @@ enum class CAM {
     
     CVBufferRelease(mGrabbedPixels);
     mGrabbedPixels = NULL;
+    return status == kCVReturnSuccess;
 }
 
 -(void) stopCap {
@@ -12844,6 +12861,8 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 #if !TARGET_OS_IPHONE
 -(void) kitti_replay;
 -(void) kitti_replay_matrix;
+-(void) colour_amplification;
+-(void) colour_amplification_mlxpipe;
 -(void) salsa_reciver;
 #endif
 -(void) depth_sender;
@@ -13049,6 +13068,607 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
         [self->pRender updateBaseImageV2:out];
     });
 }
+
+#if !TARGET_OS_IPHONE
+// Mac webcam -> spatial averaging -> temporal band-pass -> magnified colour. This visualizes
+// colour variation; it does not classify deepfakes or claim that every oscillation is a pulse.
+- (void) colour_amplification {
+    dispatch_queue_t queue = dispatch_queue_create("com.engine.colour-amplification", DISPATCH_QUEUE_SERIAL);
+    SliderGroup ui(self, queue);
+    ColourAmplificationControls controls;
+    ui.section(@"Colour amplification");
+    controls.gain = ui.slider(@"Amplification", 0.0f, 100.0f, 40.0f);
+    controls.low_hz = ui.slider(@"Low frequency (Hz)", 0.1f, 1.5f, 0.7f);
+    controls.high_hz = ui.slider(@"High frequency (Hz)", 1.6f, 4.0f, 2.5f);
+    controls.limit = ui.slider(@"Maximum colour change", 0.0f, 64.0f, 24.0f);
+    controls.colour_only = ui.toggle(@"Suppress brightness changes", true);
+    matrix face_only = ui.toggle(@"Face only", true);
+    controls.split = ui.toggle(@"Original on left", true);
+    controls.difference = ui.toggle(@"Show colour signal", false);
+    matrix paused = ui.toggle(@"Freeze preview", false);
+    matrix lock_camera = ui.toggle(@"Lock exposure / white balance", false);
+    __block bool reset = true;
+    ui.button(@"Reset temporal filter", ^{ reset = true; });
+
+    // Every detector version stays selectable, so a new one can be compared live against the
+    // old ones (tools/pulse_bench compares them offline on recorded clips).
+    ui.section(@"Pulse check");
+    matrix pulse_version = ui.slider_int(@"Pulse check version", kPulseFirstVersion, kPulseLatestVersion, kPulseLatestVersion);
+    // Recorded clips hold exactly what every version reads (block means, face box, landmark ROIs).
+    __block FILE* clip = nullptr;
+    __block double clip_end = 0.0;
+    __block int clip_label = -1;
+    __block NSString* clip_path = nil;
+    ui.button(@"Record 20 s · real face", ^{ clip_label = 1; });
+    ui.button(@"Record 20 s · photo or screen", ^{ clip_label = 0; });
+
+    AppletPanel* panel = self.appletPanel;
+    ui.section(@"Capture");
+    [panel addReadoutWithTitle:@"Camera" value:@"Starting…"];
+    [panel addReadoutWithTitle:@"Capture FPS" value:@"—"];
+    [panel addReadoutWithTitle:@"Face region" value:@"Looking for a face"];
+    [panel addReadoutWithTitle:@"Temporal filter" value:@"Warming up"];
+    [panel addReadoutWithTitle:@"Pulse check" value:@"Measuring"];
+    [panel addReadoutWithTitle:@"Pulse evidence" value:@"—"];
+    [panel addReadoutWithTitle:@"Pulse version" value:@"—"];
+    [panel addReadoutWithTitle:@"Landmarks" value:@"—"];
+    [panel addReadoutWithTitle:@"Clip" value:@"Not recording"];
+    [panel addReadoutWithTitle:@"Camera effects" value:@"—"];
+    [panel addReadoutWithTitle:@"Preview" value:@"Original left · amplified right"];
+    [panel addReadoutWithTitle:@"Recording tip" value:@"Steady light · keep still"];
+
+    // The viewer is registered on main. Only immutable, tapeless snapshots cross back here.
+    auto viewer = std::make_shared<Viewer>();
+    viewer->camera = std::make_shared<Camera3D>();
+    auto preview = std::make_shared<ImageController>(viewer->image());
+    pRender->viewers.push_back(viewer);
+    pRender->renderInfiniteGrid = false;
+    [self.appletToolbar removeAll];
+
+    AVAuthorizationStatus authorization = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (authorization == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+            [panel setText:granted ? @"Starting…" : @"Camera access denied in System Settings"
+                forReadoutTitled:@"Camera"];
+        }];
+    }
+
+    __block matrix frame;
+    __block std::shared_ptr<ColourAmplification> amplifier;
+    __block double last_time = -1.0, last_face_check = -1.0, last_readout = -1.0;
+    __block CGRect face = CGRectZero;
+    __block bool exposure_locked = false, was_paused = false, face_moved = false, pulse_on = true;
+    __block std::shared_ptr<PulseDetector> detector;
+    __block PulseVerdict verdict;
+    __block double landmark_ms = 0.0;
+    __block float last_face_mode = 1.0f;
+    __block double fps = 0.0;
+    __block size_m source_h = 0, source_w = 0;
+    VNDetectFaceRectanglesRequest* face_request = [[VNDetectFaceRectanglesRequest alloc] init];
+    VNDetectFaceLandmarksRequest* landmark_request = [[VNDetectFaceLandmarksRequest alloc] init];
+
+    [self attachToGCDQueue:^{
+        @autoreleasepool {
+            AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            if (status != AVAuthorizationStatusAuthorized) {
+                [panel setText:status == AVAuthorizationStatusNotDetermined ? @"Waiting for camera permission"
+                               : @"Allow camera access in System Settings" forReadoutTitled:@"Camera"];
+                return;
+            }
+            if (!self->cap) {
+                AVCaptureDevice* device = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                           mediaType:AVMediaTypeVideo
+                                                                            position:AVCaptureDevicePositionUnspecified];
+                if (!device) {
+                    [panel setText:@"No built-in camera found" forReadoutTitled:@"Camera"];
+                    return;
+                }
+                // Center Stage re-crops every frame, which moves the face under the pulse regions.
+                // Studio Light and Portrait re-light the face and can erase the pulse; macOS only
+                // lets the user turn those off (Control Center > Video Effects), so they're reported.
+                AVCaptureDevice.centerStageControlMode = AVCaptureCenterStageControlModeApp;
+                AVCaptureDevice.centerStageEnabled = NO;
+                self->cap = [[CapReader alloc] initWithCam:1];
+                [panel setText:device.localizedName forReadoutTitled:@"Camera"];
+            }
+            bool should_lock = *(float*)lock_camera.buffer > 0.5f;
+            if (should_lock != exposure_locked) {
+                AVCaptureDevice* device = self->cap->mCaptureDevice;
+                if ([device lockForConfiguration:nil]) {
+                    AVCaptureExposureMode exposure = should_lock ? AVCaptureExposureModeLocked : AVCaptureExposureModeContinuousAutoExposure;
+                    AVCaptureWhiteBalanceMode balance = should_lock ? AVCaptureWhiteBalanceModeLocked : AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance;
+                    if ([device isExposureModeSupported:exposure]) device.exposureMode = exposure;
+                    if ([device isWhiteBalanceModeSupported:balance]) device.whiteBalanceMode = balance;
+                    [device unlockForConfiguration];
+                    exposure_locked = should_lock;
+                    reset = true;
+                }
+            }
+            if (*(float*)paused.buffer > 0.5f) { was_paused = true; return; }
+            if (was_paused) { reset = true; was_paused = false; }
+
+            CMTime presentation = kCMTimeInvalid;
+            if (![self->cap read_metal:frame timestamp:&presentation] || !CMTIME_IS_NUMERIC(presentation)) return;
+            double time = CMTimeGetSeconds(presentation);
+            if (!std::isfinite(time) || time <= last_time) return;
+            double elapsed = last_time < 0.0 ? 0.0 : time - last_time;
+            if (elapsed > 0.0) fps = fps == 0.0 ? 1.0 / elapsed : fps * 0.9 + 0.1 / elapsed;
+            if (elapsed > 0.25) { reset = true; face = CGRectZero; last_face_check = -1.0; }
+            last_time = time;
+            if (!amplifier || source_h != frame.shape()[0] || source_w != frame.shape()[1]) {
+                source_h = frame.shape()[0]; source_w = frame.shape()[1];
+                amplifier = std::make_shared<ColourAmplification>(source_h, source_w, controls);
+                face = CGRectZero; last_face_check = -1.0; reset = true;
+            }
+
+            bool use_face = *(float*)face_only.buffer > 0.5f;
+            if (use_face != (last_face_mode > 0.5f)) { reset = true; last_face_check = -1.0; }
+            last_face_mode = use_face ? 1.0f : 0.0f;
+            // Vision reads the exact BGRA sample the matrix graph will process. No second camera
+            // consumer and no separate capture pipeline.
+            CVPixelBufferRef pixels = nullptr;
+            if (CVPixelBufferCreateWithBytes(kCFAllocatorDefault, source_w, source_h, kCVPixelFormatType_32BGRA,
+                    frame.buffer, source_w * 4, nullptr, nullptr, nullptr, &pixels) != kCVReturnSuccess) pixels = nullptr;
+            // The pulse check needs the face in whole-frame mode too.
+            if (last_face_check < 0.0 || time - last_face_check >= 0.2) {
+                CGRect detected = CGRectZero;
+                if (pixels) {
+                    VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixels options:@{}];
+                    NSError* error = nil;
+                    if ([handler performRequests:@[face_request] error:&error]) {
+                        float biggest = 0.0f;
+                        for (VNFaceObservation* observation in face_request.results) {
+                            CGRect bounds = observation.boundingBox;
+                            float area = bounds.size.width * bounds.size.height;
+                            if (observation.confidence >= 0.5f && area > biggest) {
+                                biggest = area;
+                                detected = CGRectMake(bounds.origin.x, 1.0 - CGRectGetMaxY(bounds), bounds.size.width, bounds.size.height);
+                            }
+                        }
+                    }
+                }
+                // Flush old colour history when the subject is lost or moves substantially. A move
+                // keeps the pulse history: Vision's box jitters, and 5 s of re-measuring per jitter
+                // would keep the gain off.
+                if (CGRectIsEmpty(face) != CGRectIsEmpty(detected)) reset = true;
+                else if (fabs(CGRectGetMidX(face) - CGRectGetMidX(detected)) > 0.04
+                    || fabs(CGRectGetMidY(face) - CGRectGetMidY(detected)) > 0.04
+                    || fabs(face.size.width - detected.size.width) > 0.06) face_moved = true;
+                face = detected;
+                last_face_check = time;
+            }
+            // Landmarks every frame (V4+ and recordings): forehead/cheek ROIs follow the face.
+            PulseFaceLandmarks landmarks;
+            if (pixels) {
+                double started = CACurrentMediaTime();
+                VNImageRequestHandler* handler = [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixels options:@{}];
+                if ([handler performRequests:@[landmark_request] error:nil]) {
+                    float biggest = 0.0f;
+                    for (VNFaceObservation* observation in landmark_request.results) {
+                        CGRect b = observation.boundingBox;
+                        if (observation.confidence < 0.5f || !observation.landmarks || b.size.width * b.size.height <= biggest) continue;
+                        biggest = b.size.width * b.size.height;
+                        // Landmark points are normalized inside the box, bottom-left origin.
+                        auto points = [&](VNFaceLandmarkRegion2D* region) {
+                            std::vector<PulseFaceLandmarks::Point> out;
+                            for (NSUInteger i = 0; region && i < region.pointCount; ++i) {
+                                CGPoint p = region.normalizedPoints[i];
+                                out.push_back({(float)(b.origin.x + p.x * b.size.width),
+                                               (float)(1.0 - (b.origin.y + p.y * b.size.height))});
+                            }
+                            return out;
+                        };
+                        landmarks = PulseFaceLandmarks();
+                        landmarks.box[0] = b.origin.x; landmarks.box[1] = 1.0 - CGRectGetMaxY(b);
+                        landmarks.box[2] = b.size.width; landmarks.box[3] = b.size.height;
+                        landmarks.left_brow = points(observation.landmarks.leftEyebrow);
+                        landmarks.right_brow = points(observation.landmarks.rightEyebrow);
+                        landmarks.left_eye = points(observation.landmarks.leftEye);
+                        landmarks.right_eye = points(observation.landmarks.rightEye);
+                        landmarks.nose = points(observation.landmarks.nose);
+                        landmarks.valid = true;
+                    }
+                }
+                landmark_ms = landmark_ms * 0.9 + 100.0 * (CACurrentMediaTime() - started);
+                CVPixelBufferRelease(pixels);
+            }
+
+            int version = *(int32_t*)pulse_version.buffer;
+            if (!detector || detector->version() != version) {
+                detector = make_pulse_detector(version);
+                verdict = PulseVerdict();
+                pulse_on = version == 1;
+            }
+
+            amplifier->set_region(face.origin.x, face.origin.y, face.size.width, face.size.height, use_face);
+            amplifier->process(frame, time, reset || face_moved, pulse_on);
+            reset = face_moved = false;
+
+            PulseInput pulse_input;
+            pulse_input.time = time;
+            pulse_input.low_hz = *(float*)controls.low_hz.buffer;
+            pulse_input.high_hz = *(float*)controls.high_hz.buffer;
+            pulse_input.rows = amplifier->small_height;
+            pulse_input.cols = amplifier->small_width;
+            pulse_input.blocks = amplifier->blocks();
+            pulse_input.face[0] = face.origin.x; pulse_input.face[1] = face.origin.y;
+            pulse_input.face[2] = face.size.width; pulse_input.face[3] = face.size.height;
+            float rects[kPulseRois][4];
+            pulse_rois_v4(landmarks, (int)source_w, (int)source_h, rects);
+            pulse_roi_means((const uint8_t*)frame.buffer, (int)source_w, (int)source_h, source_w * 4, rects, pulse_input.roi);
+            verdict = detector->update(pulse_input);
+            pulse_on = verdict.state == PulseVerdict::Pulse;   // gates the next frame's gain
+
+            if (clip_label >= 0 && !clip) {
+                NSString* folder = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/WorldOf3D/PulseClips"];
+                [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+                NSDateFormatter* stamp = [[NSDateFormatter alloc] init];
+                stamp.dateFormat = @"yyyyMMdd-HHmmss";
+                clip_path = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%@.pulseclip",
+                    clip_label == 1 ? @"live" : @"spoof", [stamp stringFromDate:[NSDate date]]]];
+                clip = fopen(clip_path.fileSystemRepresentation, "wb");
+                if (clip && !PulseClip::write_header(clip, (uint32_t)pulse_input.rows, (uint32_t)pulse_input.cols, (uint32_t)clip_label)) {
+                    fclose(clip); clip = nullptr;
+                }
+                if (!clip) { [panel setText:@"Couldn't create the clip file" forReadoutTitled:@"Clip"]; clip_label = -1; }
+                clip_end = time + 20.0;
+            }
+            if (clip) {
+                bool ok = PulseClip::write_frame(clip, pulse_input);
+                if (!ok || time >= clip_end) {
+                    fclose(clip); clip = nullptr; clip_label = -1;
+                    [panel setText:ok ? [NSString stringWithFormat:@"Saved %@", clip_path.lastPathComponent] : @"Write failed"
+                        forReadoutTitled:@"Clip"];
+                    NSLog(@"Pulse clip: %@", clip_path);
+                }
+            }
+
+            matrix snapshot = matrix::withShape({amplifier->height, amplifier->width, 4}, dtype::UInt8);
+            snapshot.begin_refcount();
+            memcpy(snapshot.buffer, amplifier->output.buffer, snapshot.total_size);
+            // A divider makes the original/amplified boundary visible without changing inputs.
+            if (*(float*)controls.split.buffer > 0.5f) {
+                uint8_t* bytes = (uint8_t*)snapshot.buffer;
+                for (size_m row = 0; row < amplifier->height; ++row) {
+                    size_t offset = ((size_t)row * amplifier->width + amplifier->width / 2) * 4;
+                    bytes[offset] = bytes[offset + 1] = bytes[offset + 2] = 230;
+                }
+            }
+            preview->update(snapshot, ImageController::Order::BGRA);
+            if (last_readout < 0.0 || time - last_readout >= 0.25) {
+                [panel setText:[NSString stringWithFormat:@"%.1f", fps] forReadoutTitled:@"Capture FPS"];
+                [panel setText:!use_face ? @"Whole frame" : CGRectIsEmpty(face) ? @"No face — amplification off" : @"Face found"
+                    forReadoutTitled:@"Face region"];
+                [panel setText:amplifier->warming_up() ? @"Warming up (2 seconds)" : @"Live colour band"
+                    forReadoutTitled:@"Temporal filter"];
+                const PulseVerdict& pulse = verdict;
+                NSString* pulse_text =
+                    detector->version() == 1 ? @"Off (V1 amplifies everything)"
+                  : pulse.state == PulseVerdict::Pulse ? [NSString stringWithFormat:@"Pulse · about %.0f BPM", pulse.bpm]
+                  : pulse.state == PulseVerdict::NoFace ? @"No pulse — no face"
+                  : pulse.state == PulseVerdict::Measuring
+                        ? [NSString stringWithFormat:@"Measuring %.0f / %.0f s", pulse.measured, pulse.needed]
+                  : [NSString stringWithFormat:@"No pulse — %s", pulse.reason];
+                [panel setText:pulse_text forReadoutTitled:@"Pulse check"];
+                [panel setText:pulse.evidence[0] ? @(pulse.evidence) : @"—" forReadoutTitled:@"Pulse evidence"];
+                [panel setText:[NSString stringWithFormat:@"V%d · %s", detector->version(), detector->summary()]
+                    forReadoutTitled:@"Pulse version"];
+                int rois = 0;
+                for (int r = 0; r < kPulseRois; ++r) rois += pulse_input.roi[r][3] > 0.0f;
+                [panel setText:[NSString stringWithFormat:@"%s · %d/5 regions · %.1f ms", landmarks.valid ? "Face" : "None",
+                                   rois, landmark_ms] forReadoutTitled:@"Landmarks"];
+                AVCaptureDevice* camera_device = self->cap->mCaptureDevice;
+                NSMutableArray* effects = [NSMutableArray array];
+                if (camera_device.centerStageActive) [effects addObject:@"Center Stage"];
+                if (camera_device.portraitEffectActive) [effects addObject:@"Portrait"];
+                if (camera_device.studioLightActive) [effects addObject:@"Studio Light"];
+                [panel setText:effects.count ? [NSString stringWithFormat:@"%@ on — turn off in Control Center",
+                                                   [effects componentsJoinedByString:@", "]] : @"None"
+                    forReadoutTitled:@"Camera effects"];
+                if (clip) [panel setText:[NSString stringWithFormat:@"Recording %@ · %.0f s left",
+                                              clip_label == 1 ? @"real face" : @"photo/screen", clip_end - time]
+                             forReadoutTitled:@"Clip"];
+                BOOL split = *(float*)controls.split.buffer > 0.5f;
+                BOOL difference = *(float*)controls.difference.buffer > 0.5f;
+                [panel setText:split ? (difference ? @"Original left · colour signal right" : @"Original left · amplified right")
+                                      : (difference ? @"Colour signal" : @"Amplified") forReadoutTitled:@"Preview"];
+                last_readout = time;
+            }
+        }
+    } withFPS:30 onQueue:queue];
+}
+#endif
+
+#if !TARGET_OS_IPHONE
+// colour_amplification with mlxpipe (MediaPipe's face mesh on MLX, Inference/MlxpipeFace.h) in
+// place of Vision: one tracker call per frame gives both the face box and the landmarks that
+// place the pulse regions. Everything after the face step is the same as colour_amplification.
+- (void) colour_amplification_mlxpipe {
+    dispatch_queue_t queue = dispatch_queue_create("com.engine.colour-amplification-mlxpipe", DISPATCH_QUEUE_SERIAL);
+    SliderGroup ui(self, queue);
+    ColourAmplificationControls controls;
+    ui.section(@"Colour amplification · mlxpipe");
+    controls.gain = ui.slider(@"Amplification", 0.0f, 100.0f, 40.0f);
+    controls.low_hz = ui.slider(@"Low frequency (Hz)", 0.1f, 1.5f, 0.7f);
+    controls.high_hz = ui.slider(@"High frequency (Hz)", 1.6f, 4.0f, 2.5f);
+    controls.limit = ui.slider(@"Maximum colour change", 0.0f, 64.0f, 24.0f);
+    controls.colour_only = ui.toggle(@"Suppress brightness changes", true);
+    matrix face_only = ui.toggle(@"Face only", true);
+    controls.split = ui.toggle(@"Original on left", true);
+    controls.difference = ui.toggle(@"Show colour signal", false);
+    matrix paused = ui.toggle(@"Freeze preview", false);
+    matrix lock_camera = ui.toggle(@"Lock exposure / white balance", false);
+    __block bool reset = true;
+    ui.button(@"Reset temporal filter", ^{ reset = true; });
+
+    // Every detector version stays selectable, so a new one can be compared live against the
+    // old ones (tools/pulse_bench compares them offline on recorded clips).
+    ui.section(@"Pulse check");
+    matrix pulse_version = ui.slider_int(@"Pulse check version", kPulseFirstVersion, kPulseLatestVersion, kPulseLatestVersion);
+    // Recorded clips hold exactly what every version reads (block means, face box, landmark ROIs).
+    __block FILE* clip = nullptr;
+    __block double clip_end = 0.0;
+    __block int clip_label = -1;
+    __block NSString* clip_path = nil;
+    ui.button(@"Record 20 s · real face", ^{ clip_label = 1; });
+    ui.button(@"Record 20 s · photo or screen", ^{ clip_label = 0; });
+
+    AppletPanel* panel = self.appletPanel;
+    ui.section(@"Capture");
+    [panel addReadoutWithTitle:@"Camera" value:@"Starting…"];
+    [panel addReadoutWithTitle:@"Capture FPS" value:@"—"];
+    [panel addReadoutWithTitle:@"Face region" value:@"Looking for a face"];
+    [panel addReadoutWithTitle:@"Temporal filter" value:@"Warming up"];
+    [panel addReadoutWithTitle:@"Pulse check" value:@"Measuring"];
+    [panel addReadoutWithTitle:@"Pulse evidence" value:@"—"];
+    [panel addReadoutWithTitle:@"Pulse version" value:@"—"];
+    [panel addReadoutWithTitle:@"Landmarks" value:@"—"];
+    [panel addReadoutWithTitle:@"Clip" value:@"Not recording"];
+    [panel addReadoutWithTitle:@"Camera effects" value:@"—"];
+    [panel addReadoutWithTitle:@"Preview" value:@"Original left · amplified right"];
+    [panel addReadoutWithTitle:@"Recording tip" value:@"Steady light · keep still"];
+
+    // The viewer is registered on main. Only immutable, tapeless snapshots cross back here.
+    auto viewer = std::make_shared<Viewer>();
+    viewer->camera = std::make_shared<Camera3D>();
+    auto preview = std::make_shared<ImageController>(viewer->image());
+    pRender->viewers.push_back(viewer);
+    pRender->renderInfiniteGrid = false;
+    [self.appletToolbar removeAll];
+
+    AVAuthorizationStatus authorization = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (authorization == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+            [panel setText:granted ? @"Starting…" : @"Camera access denied in System Settings"
+                forReadoutTitled:@"Camera"];
+        }];
+    }
+
+    __block matrix frame;
+    __block std::shared_ptr<ColourAmplification> amplifier;
+    __block double last_time = -1.0, last_readout = -1.0;
+    __block CGRect face = CGRectZero;
+    __block bool exposure_locked = false, was_paused = false, face_moved = false, pulse_on = true;
+    __block std::shared_ptr<PulseDetector> detector;
+    __block PulseVerdict verdict;
+    __block double landmark_ms = 0.0;
+    __block float last_face_mode = 1.0f;
+    __block double fps = 0.0;
+    __block size_m source_h = 0, source_w = 0;
+    // mlxpipe stays alive for the whole applet: its models and its tracking state carry over
+    // between frames. Each frame's host_op node sends the frame to it. Created on the queue on
+    // the first frame, so loading the models doesn't block the UI.
+    NSString* model_path = [[NSBundle mainBundle] pathForResource:@"face_landmarker" ofType:@"task"]
+        ?: @"/Users/adityadude/Documents/C++XCODE/MEDIAPIPE_MLX_PORT/tools/models/face_landmarker.task";
+    __block std::shared_ptr<MlxpipeFace> tracker;
+    __block NSString* tracker_error = nil;
+
+    [self attachToGCDQueue:^{
+        @autoreleasepool {
+            AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+            if (status != AVAuthorizationStatusAuthorized) {
+                [panel setText:status == AVAuthorizationStatusNotDetermined ? @"Waiting for camera permission"
+                               : @"Allow camera access in System Settings" forReadoutTitled:@"Camera"];
+                return;
+            }
+            if (!self->cap) {
+                AVCaptureDevice* device = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                                                           mediaType:AVMediaTypeVideo
+                                                                            position:AVCaptureDevicePositionUnspecified];
+                if (!device) {
+                    [panel setText:@"No built-in camera found" forReadoutTitled:@"Camera"];
+                    return;
+                }
+                // Center Stage re-crops every frame, which moves the face under the pulse regions.
+                // Studio Light and Portrait re-light the face and can erase the pulse; macOS only
+                // lets the user turn those off (Control Center > Video Effects), so they're reported.
+                AVCaptureDevice.centerStageControlMode = AVCaptureCenterStageControlModeApp;
+                AVCaptureDevice.centerStageEnabled = NO;
+                self->cap = [[CapReader alloc] initWithCam:1];
+                [panel setText:device.localizedName forReadoutTitled:@"Camera"];
+            }
+            bool should_lock = *(float*)lock_camera.buffer > 0.5f;
+            if (should_lock != exposure_locked) {
+                AVCaptureDevice* device = self->cap->mCaptureDevice;
+                if ([device lockForConfiguration:nil]) {
+                    AVCaptureExposureMode exposure = should_lock ? AVCaptureExposureModeLocked : AVCaptureExposureModeContinuousAutoExposure;
+                    AVCaptureWhiteBalanceMode balance = should_lock ? AVCaptureWhiteBalanceModeLocked : AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance;
+                    if ([device isExposureModeSupported:exposure]) device.exposureMode = exposure;
+                    if ([device isWhiteBalanceModeSupported:balance]) device.whiteBalanceMode = balance;
+                    [device unlockForConfiguration];
+                    exposure_locked = should_lock;
+                    reset = true;
+                }
+            }
+            if (*(float*)paused.buffer > 0.5f) { was_paused = true; return; }
+            if (was_paused) { reset = true; was_paused = false; }
+
+            CMTime presentation = kCMTimeInvalid;
+            if (![self->cap read_metal:frame timestamp:&presentation] || !CMTIME_IS_NUMERIC(presentation)) return;
+            double time = CMTimeGetSeconds(presentation);
+            if (!std::isfinite(time) || time <= last_time) return;
+            double elapsed = last_time < 0.0 ? 0.0 : time - last_time;
+            if (elapsed > 0.0) fps = fps == 0.0 ? 1.0 / elapsed : fps * 0.9 + 0.1 / elapsed;
+            if (elapsed > 0.25) { reset = true; face = CGRectZero; }
+            last_time = time;
+            if (!amplifier || source_h != frame.shape()[0] || source_w != frame.shape()[1]) {
+                source_h = frame.shape()[0]; source_w = frame.shape()[1];
+                amplifier = std::make_shared<ColourAmplification>(source_h, source_w, controls);
+                face = CGRectZero; reset = true;
+            }
+
+            bool use_face = *(float*)face_only.buffer > 0.5f;
+            if (use_face != (last_face_mode > 0.5f)) reset = true;
+            last_face_mode = use_face ? 1.0f : 0.0f;
+            if (!tracker && !tracker_error) {
+                try { tracker = std::make_shared<MlxpipeFace>(model_path.UTF8String); }
+                catch (const std::exception& e) { tracker_error = @(e.what()); }
+            }
+            // One node per frame: the frame goes in by reference and the face comes out as
+            // [count, box, 478 points, blendshapes]. The tracker only re-runs face detection when
+            // it loses the face, so there is no separate 5 Hz box check. Needed in whole-frame
+            // mode too, for the pulse check.
+            PulseFaceLandmarks landmarks;
+            CGRect detected = CGRectZero;
+            if (tracker) {
+                const MlxpipeFace& current = *tracker;   // lambdas can't capture __block variables
+                double started = CACurrentMediaTime();
+                matrix face_out = MlxpipeFace::track(tracker, frame, time);
+                face_out.eval();
+                if (const mlxpipe_face_landmarks* f = MlxpipeFace::face(face_out)) {
+                    detected = CGRectMake(f->xmin, f->ymin, f->width, f->height);
+                    // The same five groups Vision gave, from the mesh (normalized, top-left origin).
+                    auto points = [&](mlxpipe_face_region region) {
+                        int count = 0;
+                        const int* indices = current.region(region, &count);
+                        std::vector<PulseFaceLandmarks::Point> out;
+                        for (int k = 0; k < count; ++k) out.push_back({f->landmarks[indices[k]].x, f->landmarks[indices[k]].y});
+                        return out;
+                    };
+                    landmarks.box[0] = f->xmin; landmarks.box[1] = f->ymin;
+                    landmarks.box[2] = f->width; landmarks.box[3] = f->height;
+                    landmarks.left_brow = points(MLXPIPE_FACE_REGION_LEFT_EYEBROW);
+                    landmarks.right_brow = points(MLXPIPE_FACE_REGION_RIGHT_EYEBROW);
+                    landmarks.left_eye = points(MLXPIPE_FACE_REGION_LEFT_EYE);
+                    landmarks.right_eye = points(MLXPIPE_FACE_REGION_RIGHT_EYE);
+                    landmarks.nose = points(MLXPIPE_FACE_REGION_NOSE);
+                    landmarks.valid = true;
+                }
+                landmark_ms = landmark_ms * 0.9 + 100.0 * (CACurrentMediaTime() - started);
+            }
+            // Flush old colour history when the subject is lost or moves substantially; a move
+            // keeps the pulse history.
+            if (CGRectIsEmpty(face) != CGRectIsEmpty(detected)) reset = true;
+            else if (fabs(CGRectGetMidX(face) - CGRectGetMidX(detected)) > 0.04
+                || fabs(CGRectGetMidY(face) - CGRectGetMidY(detected)) > 0.04
+                || fabs(face.size.width - detected.size.width) > 0.06) face_moved = true;
+            face = detected;
+
+            int version = *(int32_t*)pulse_version.buffer;
+            if (!detector || detector->version() != version) {
+                detector = make_pulse_detector(version);
+                verdict = PulseVerdict();
+                pulse_on = version == 1;
+            }
+
+            amplifier->set_region(face.origin.x, face.origin.y, face.size.width, face.size.height, use_face);
+            amplifier->process(frame, time, reset || face_moved, pulse_on);
+            reset = face_moved = false;
+
+            PulseInput pulse_input;
+            pulse_input.time = time;
+            pulse_input.low_hz = *(float*)controls.low_hz.buffer;
+            pulse_input.high_hz = *(float*)controls.high_hz.buffer;
+            pulse_input.rows = amplifier->small_height;
+            pulse_input.cols = amplifier->small_width;
+            pulse_input.blocks = amplifier->blocks();
+            pulse_input.face[0] = face.origin.x; pulse_input.face[1] = face.origin.y;
+            pulse_input.face[2] = face.size.width; pulse_input.face[3] = face.size.height;
+            float rects[kPulseRois][4];
+            pulse_rois_v4(landmarks, (int)source_w, (int)source_h, rects);
+            pulse_roi_means((const uint8_t*)frame.buffer, (int)source_w, (int)source_h, source_w * 4, rects, pulse_input.roi);
+            verdict = detector->update(pulse_input);
+            pulse_on = verdict.state == PulseVerdict::Pulse;   // gates the next frame's gain
+
+            if (clip_label >= 0 && !clip) {
+                NSString* folder = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/WorldOf3D/PulseClips"];
+                [[NSFileManager defaultManager] createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+                NSDateFormatter* stamp = [[NSDateFormatter alloc] init];
+                stamp.dateFormat = @"yyyyMMdd-HHmmss";
+                clip_path = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%@.pulseclip",
+                    clip_label == 1 ? @"live_mlxpipe" : @"spoof_mlxpipe", [stamp stringFromDate:[NSDate date]]]];
+                clip = fopen(clip_path.fileSystemRepresentation, "wb");
+                if (clip && !PulseClip::write_header(clip, (uint32_t)pulse_input.rows, (uint32_t)pulse_input.cols, (uint32_t)clip_label)) {
+                    fclose(clip); clip = nullptr;
+                }
+                if (!clip) { [panel setText:@"Couldn't create the clip file" forReadoutTitled:@"Clip"]; clip_label = -1; }
+                clip_end = time + 20.0;
+            }
+            if (clip) {
+                bool ok = PulseClip::write_frame(clip, pulse_input);
+                if (!ok || time >= clip_end) {
+                    fclose(clip); clip = nullptr; clip_label = -1;
+                    [panel setText:ok ? [NSString stringWithFormat:@"Saved %@", clip_path.lastPathComponent] : @"Write failed"
+                        forReadoutTitled:@"Clip"];
+                    NSLog(@"Pulse clip: %@", clip_path);
+                }
+            }
+
+            matrix snapshot = matrix::withShape({amplifier->height, amplifier->width, 4}, dtype::UInt8);
+            snapshot.begin_refcount();
+            memcpy(snapshot.buffer, amplifier->output.buffer, snapshot.total_size);
+            // A divider makes the original/amplified boundary visible without changing inputs.
+            if (*(float*)controls.split.buffer > 0.5f) {
+                uint8_t* bytes = (uint8_t*)snapshot.buffer;
+                for (size_m row = 0; row < amplifier->height; ++row) {
+                    size_t offset = ((size_t)row * amplifier->width + amplifier->width / 2) * 4;
+                    bytes[offset] = bytes[offset + 1] = bytes[offset + 2] = 230;
+                }
+            }
+            preview->update(snapshot, ImageController::Order::BGRA);
+            if (last_readout < 0.0 || time - last_readout >= 0.25) {
+                [panel setText:[NSString stringWithFormat:@"%.1f", fps] forReadoutTitled:@"Capture FPS"];
+                [panel setText:tracker_error ?: !use_face ? @"Whole frame" : CGRectIsEmpty(face) ? @"No face — amplification off" : @"Face found"
+                    forReadoutTitled:@"Face region"];
+                [panel setText:amplifier->warming_up() ? @"Warming up (2 seconds)" : @"Live colour band"
+                    forReadoutTitled:@"Temporal filter"];
+                const PulseVerdict& pulse = verdict;
+                NSString* pulse_text =
+                    detector->version() == 1 ? @"Off (V1 amplifies everything)"
+                  : pulse.state == PulseVerdict::Pulse ? [NSString stringWithFormat:@"Pulse · about %.0f BPM", pulse.bpm]
+                  : pulse.state == PulseVerdict::NoFace ? @"No pulse — no face"
+                  : pulse.state == PulseVerdict::Measuring
+                        ? [NSString stringWithFormat:@"Measuring %.0f / %.0f s", pulse.measured, pulse.needed]
+                  : [NSString stringWithFormat:@"No pulse — %s", pulse.reason];
+                [panel setText:pulse_text forReadoutTitled:@"Pulse check"];
+                [panel setText:pulse.evidence[0] ? @(pulse.evidence) : @"—" forReadoutTitled:@"Pulse evidence"];
+                [panel setText:[NSString stringWithFormat:@"V%d · %s", detector->version(), detector->summary()]
+                    forReadoutTitled:@"Pulse version"];
+                int rois = 0;
+                for (int r = 0; r < kPulseRois; ++r) rois += pulse_input.roi[r][3] > 0.0f;
+                [panel setText:[NSString stringWithFormat:@"%s · %d/5 regions · %.1f ms", landmarks.valid ? "Face" : "None",
+                                   rois, landmark_ms] forReadoutTitled:@"Landmarks"];
+                AVCaptureDevice* camera_device = self->cap->mCaptureDevice;
+                NSMutableArray* effects = [NSMutableArray array];
+                if (camera_device.centerStageActive) [effects addObject:@"Center Stage"];
+                if (camera_device.portraitEffectActive) [effects addObject:@"Portrait"];
+                if (camera_device.studioLightActive) [effects addObject:@"Studio Light"];
+                [panel setText:effects.count ? [NSString stringWithFormat:@"%@ on — turn off in Control Center",
+                                                   [effects componentsJoinedByString:@", "]] : @"None"
+                    forReadoutTitled:@"Camera effects"];
+                if (clip) [panel setText:[NSString stringWithFormat:@"Recording %@ · %.0f s left",
+                                              clip_label == 1 ? @"real face" : @"photo/screen", clip_end - time]
+                             forReadoutTitled:@"Clip"];
+                BOOL split = *(float*)controls.split.buffer > 0.5f;
+                BOOL difference = *(float*)controls.difference.buffer > 0.5f;
+                [panel setText:split ? (difference ? @"Original left · colour signal right" : @"Original left · amplified right")
+                                      : (difference ? @"Colour signal" : @"Amplified") forReadoutTitled:@"Preview"];
+                last_readout = time;
+            }
+        }
+    } withFPS:30 onQueue:queue];
+}
+#endif
 
 - (void) basics {
 
@@ -15875,6 +16495,85 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
 }
 
 -(void) computational_graphV2 {
+    // Colour amplification regression: startup/reset are silent, capture samples are unique,
+    // and the temporal recurrence agrees with the exact exponential low-pass equation.
+    {
+        ColourAmplificationControls controls;
+        ColourAmplification filter(16, 24, controls);
+        matrix frame = matrix::withShape({16, 24, 4}, dtype::UInt8);
+        std::fill_n((uint8_t*)frame.buffer, frame.total_size, (uint8_t)100);
+        for (size_t i = 3; i < frame.total_size; i += 4) ((uint8_t*)frame.buffer)[i] = 255;
+        auto require = [](bool condition) {
+            if (!condition) throw std::runtime_error("Colour amplification regression failed");
+        };
+        require(filter.process(frame, 1.0));
+        for (size_t i = 0; i < filter.band.total_size; ++i) require(fabs(((float*)filter.band.buffer)[i]) < 1e-4f);
+        require(!filter.process(frame, 1.0));
+        for (size_t i = 1; i < frame.total_size; i += 4) ((uint8_t*)frame.buffer)[i] = 110;
+        require(filter.process(frame, 1.0 + 1.0 / 30.0));
+        float expected = 10.0f * (expf(-2.0f * M_PI * 0.7f / 30.0f) - expf(-2.0f * M_PI * 2.5f / 30.0f));
+        for (size_t i = 1; i < filter.band.total_size; i += 3)
+            require(fabs(((float*)filter.band.buffer)[i] - expected) < 2e-4f);
+        filter.set_region(0, 0, 0, 0, true);
+        require(filter.process(frame, 1.0 + 2.0 / 30.0));
+        require(memcmp(filter.output.buffer, frame.buffer, frame.total_size) == 0);
+        require(filter.process(frame, 2.0)); // capture gap flushes history
+        for (size_t i = 0; i < filter.band.total_size; ++i) require(fabs(((float*)filter.band.buffer)[i]) < 1e-4f);
+        printf("Colour amplification: startup, timestamps, recurrence, face mask and gap reset passed\n");
+    }
+    // Pulse check, latest version, through the real amplifier: a standing, swaying person is
+    // detected; a still photo and a photo on a flickering screen are not, and stay unamplified.
+    // tools/pulse_bench compares every version on more scenes and on recorded clips.
+    {
+        auto require = [](bool condition, const char* what) {
+            if (!condition) throw std::runtime_error(std::string("Pulse check regression failed: ") + what);
+        };
+        PulseScene scenes[3];
+        scenes[0].name = "live, standing, swaying"; scenes[0].kind = PulseScene::Live;
+        scenes[0].face_width = 0.13f; scenes[0].sway = 6.0f; scenes[0].noise = 3.0f;
+        scenes[1].name = "photo, still"; scenes[1].kind = PulseScene::Photo;
+        scenes[2].name = "photo on flickering screen"; scenes[2].kind = PulseScene::Screen;
+        scenes[2].face_width = 0.2f; scenes[2].sway = 2.0f;
+        for (PulseScene& scene : scenes) {
+            PulseSyntheticCamera camera(scene);
+            const size_m H = camera.height, W = camera.width;
+            ColourAmplificationControls controls;
+            ColourAmplification filter(H, W, controls);
+            auto detector = make_pulse_detector(kPulseLatestVersion);
+            matrix frame = matrix::withShape({H, W, 4}, dtype::UInt8);
+            PulseVerdict verdict;
+            bool pulse = false;
+            for (int k = 0; k < 14 * 30; ++k) {
+                double t = k / 30.0;
+                camera.render(t, (uint8_t*)frame.buffer);
+                float box[4];
+                camera.face_box(t, box);
+                filter.set_region(box[0], box[1], box[2], box[3], true);
+                require(filter.process(frame, 1.0 + t, false, pulse), "frame rejected");
+                PulseInput in;
+                in.time = 1.0 + t;
+                in.rows = filter.small_height; in.cols = filter.small_width;
+                in.blocks = filter.blocks();
+                std::copy_n(box, 4, in.face);
+                float rects[kPulseRois][4];
+                pulse_rois_v4(camera.landmarks(t), (int)W, (int)H, rects);
+                pulse_roi_means((const uint8_t*)frame.buffer, (int)W, (int)H, W * 4, rects, in.roi);
+                verdict = detector->update(in);
+                pulse = verdict.state == PulseVerdict::Pulse;
+            }
+            printf("Pulse check V%d %s: %s, %s, %.0f BPM (true %.0f)\n", detector->version(), scene.name,
+                   verdict.reason, verdict.evidence, verdict.bpm, scene.bpm);
+            if (scene.live()) {
+                require(verdict.state == PulseVerdict::Pulse, "live standing face not detected");
+                require(fabs(verdict.bpm - scene.bpm) <= 4.0f, "wrong heart rate");
+            } else {
+                require(verdict.state == PulseVerdict::NoPulse, "false pulse");
+                bool unchanged = memcmp(filter.output.buffer, frame.buffer, frame.total_size) == 0;
+                require(unchanged, "no pulse but the image was amplified");
+            }
+        }
+        printf("Pulse check: standing face found; still photo and flickering screen rejected\n");
+    }
     printf("\n--- CROSS TEST (METAL & CPU) ---\n");
     auto test_cross_fn = [](std::vector<matrix> inputs) -> std::vector<matrix>  {
         return { matrix::cross(inputs[0], inputs[1], -1) };
