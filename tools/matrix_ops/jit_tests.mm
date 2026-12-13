@@ -1,4 +1,4 @@
-// Standalone regression for the compiled-graph JIT (jit_graph_gpu, multi_jit_graph_gpu, grad_graph_gpu):
+// Standalone regression for the compiled-graph JIT (jit_graph_gpu, multi_jit_graph_gpu, and their jit of grad):
 // values on CPU and Metal, and a flat heap across repeated calls. Covers view tails (transpose, slice),
 // a tail that is the input, tape samples, strided and offset-slice inputs, slices inside the graph,
 // nested calls, shared nodes, outputs read by other outputs and dropped siblings in multi-output
@@ -330,14 +330,14 @@ int main(int argc, char** argv) { @autoreleasepool {
         check(all_near(outs[0], [&](size_t k) { size_t r = k / 32, c = k % 32; return 2.0f * (i + c * 32 + r); }), "multi transposed tail");
         check(all_near(outs[1], [&](size_t k) { return float(7 + 4 * 32 + k) + 1; }), "multi slice tail");
     });
-    if (run("grad")) leak_loop("grad_graph_gpu", 100, [&](int i) {
-        static auto g = matrix::grad_graph_gpu([](matrix x) { return matrix::sin(x); }, matrix::zeros({N}));
+    if (run("grad")) leak_loop("jit of grad", 100, [&](int i) {
+        static auto g = matrix::jit_graph_gpu(matrix::grad([](matrix x) { return matrix::sin(x).sum(); }), matrix::zeros({N}));
         matrix x = ramp(N, i); matrix d = g(x); d.eval_metal();
         check(all_near(d, [&](size_t k) { return std::cos(float(i + k)); }), "grad values");
     });
-    if (run("grad_multi")) leak_loop("grad_graph_gpu, several inputs", 100, [&](int i) {
-        static auto g = matrix::grad_graph_gpu([](std::vector<matrix> v) { return std::vector<matrix>{v[0] * v[1]}; },
-                                               std::vector<matrix>{matrix::zeros({N}), matrix::zeros({N})});
+    if (run("grad_multi")) leak_loop("multi jit of grad", 100, [&](int i) {
+        static auto g = matrix::multi_jit_graph_gpu(matrix::grad([](std::vector<matrix> v) { return (v[0] * v[1]).sum(); }),
+                                                    std::vector<matrix>{matrix::zeros({N}), matrix::zeros({N})});
         matrix a = ramp(N, i), b = ramp(N, 3);
         auto d = g({a, b}); d[0].eval_metal(); d[1].eval_metal();
         check(all_near(d[0], [&](size_t k) { return float(3 + k); }), "grad multi d0");

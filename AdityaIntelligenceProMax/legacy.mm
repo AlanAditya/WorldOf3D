@@ -450,7 +450,7 @@
 // ==================== LEGACY JIT / GRAD ====================
 // matrix::jit_gpu and matrix::grad_gpu, moved here from Matrix.mm. Both are broken and
 // scheduled for removal: don't use them, don't fix them, don't model anything on them.
-// Use jit_graph_gpu / grad_graph_gpu (CompiledNodePrimitive) instead.
+// Use jit_graph_gpu / multi_jit_graph_gpu of matrix::grad instead.
 // See .agents/MemoryManagement.md §8.4.
 #import <Metal/Metal.h>
 #include "matrix/matrix.h"
@@ -504,4 +504,16 @@ std::function<matrix(matrix)> matrix::grad_gpu(std::function<matrix(matrix)> fun
         
         return returnable_output;
     };
+}
+
+// matrix::grad_graph_gpu, retired: the jit of a grad does the same, e.g.
+//     matrix::jit_graph_gpu(matrix::grad([](matrix x) { return f(x).sum(); }), sample)
+// Kept as that jit for old callers: like build_grad_graph, it seeds a non-scalar output with ones
+// (the gradient of its sum), where matrix::grad requires a scalar.
+std::function<matrix(matrix)> matrix::grad_graph_gpu(std::function<matrix(matrix)> func, const matrix& sample, bool stage_io) {
+    return jit_graph_gpu([func](matrix x) { matrix out = func(x); return build_grad_graph(out, x); }, sample, stage_io);
+}
+
+std::function<std::vector<matrix>(std::vector<matrix>)> matrix::grad_graph_gpu(std::function<std::vector<matrix>(std::vector<matrix>)> func, const std::vector<matrix>& sample_inputs, bool stage_io) {
+    return multi_jit_graph_gpu([func](std::vector<matrix> xs) { std::vector<matrix> outs = func(xs); return build_grad_graph(outs, xs); }, sample_inputs, stage_io);
 }
