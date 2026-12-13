@@ -81,6 +81,54 @@ static void check_jit_rebinding() {
     }
 }
 
+// detach(): keeps a view's data after its parent and its graph are gone, including views that start
+// inside the parent's allocation (the last holder frees the allocation's start, kept in its count),
+// and evaluates a lazy matrix first.
+static void check_detach() {
+    // view(parent) is detached inside the scope; the parent dies with it; `at(k)` is the k-th element.
+    auto outlives = [](const char* what, const std::function<matrix(matrix)>& view, int parent_size,
+                       const std::function<float(size_t)>& at) {
+        matrix v;
+        {
+            matrix parent = matrix::arange(0, parent_size, 1, dtype::Float);
+            v = view(parent);
+            v.eval_cpu();
+            v.detach();
+        }
+        if (v.tape) throw std::runtime_error(std::string("view lifetime: detach kept the tape of ") + what);
+        matrix c = v.astype(v.type, true);
+        c.eval_cpu();
+        for (size_t k = 0; k < c.total_size; k++)
+            if (((float*)c.buffer)[k] != at(k)) throw std::runtime_error(std::string("view lifetime: wrong values after detaching ") + what);
+    };
+    outlives("a slice at 0 through reshapes", [](matrix p) { return p.slice(R(0, 8), 0).unsqueeze(0).squeeze(0); }, 16, [](size_t k) { return float(k); });
+    outlives("an offset slice", [](matrix p) { return p.slice(R(3, 11), 0); }, 16, [](size_t k) { return float(3 + k); });
+    outlives("a transposed offset slice", [](matrix p) { return p.reshape(4, 8).slice(R(1, 3), 0).transpose({1, 0}); }, 32,
+             [](size_t k) { return float(8 * (1 + k % 2) + k / 2); });
+    outlives("an offset slice of a slice at 0", [](matrix p) { return p.slice(R(0, 12), 0).slice(R(2, 10), 0); }, 16, [](size_t k) { return float(2 + k); });
+    matrix lazy = matrix::arange(3, 11, 1, dtype::Float);
+    lazy.detach();
+    check_values(lazy, 3);
+    // The static forms: one eval for all (a node shared by two of them, and an offset slice), then each detached.
+    matrix base = matrix::arange(0, 8, 1, dtype::Float);
+    matrix a = base + 3.0f;
+    std::vector<matrix> rest{a + 0.0f, matrix::arange(3, 11, 1, dtype::Float)};
+    matrix offset;
+    { matrix parent = matrix::arange(0, 16, 1, dtype::Float); offset = parent.slice(R(3, 11), 0); matrix::detach(a, rest, offset); }
+    if (a.tape || rest[0].tape || rest[1].tape || offset.tape) throw std::runtime_error("view lifetime: static detach kept a tape");
+    check_values(a, 3); check_values(rest[0], 3); check_values(rest[1], 3); check_values(offset, 3);
+    matrix im, re;
+    {
+        matrix z = matrix::zeros({8}, dtype::Complex64);
+        im = matrix::imag(z); re = matrix::real(z);
+        im.eval_cpu(); re.eval_cpu();
+        im.detach(); re.detach();
+    }
+    for (int k = 0; k < 8; k++)
+        if (((float*)im.buffer)[2 * k] != 0.0f || ((float*)re.buffer)[2 * k] != 0.0f)
+            throw std::runtime_error("view lifetime: wrong complex part after detach");
+}
+
 int main() { @autoreleasepool {
     for (const char* name : {"slice", "slice_nested", "reshape_view_offset", "reshape_view_squeeze",
                              "reshape_owning_offset", "reshape_view_base"}) {
@@ -88,5 +136,6 @@ int main() { @autoreleasepool {
         check_view(name, true);
     }
     check_jit_rebinding();
-    puts("Slice and reshape view lifetimes: CPU, Metal and JIT passed");
+    check_detach();
+    puts("Slice and reshape view lifetimes: CPU, Metal, JIT and detach passed");
 } }
