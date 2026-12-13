@@ -12794,6 +12794,7 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 #include "AI/Optimizers.h"
 #include "AI/RangeProjection.h"   // SalsaNext (MLX), macOS only
 #include "AI/KittiPipeline.cpp"    // kitti::Pipeline: the same pipeline on matrix (MLX), macOS only
+#include "Projects/NetworkAnalyzer.mm"   // CoreWLAN, macOS only
 
 @interface Intelligence : NSObject
 {
@@ -12864,6 +12865,8 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 -(void) colour_amplification;
 -(void) colour_amplification_mlxpipe;
 -(void) salsa_reciver;
+-(void) network_analyzer;
+-(void) network_position_point_cloud;
 #endif
 -(void) depth_sender;
 - (void) depth_reciver;
@@ -15699,6 +15702,141 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
         }
         if (new_frame) std::cout << "kitti_replay_matrix: detect " << box_ms << " ms\n";
     } withFPS:60 onQueue:queue];
+}
+#endif
+
+#if !TARGET_OS_IPHONE
+// Wi-Fi analyzer: runs the project in Projects/NetworkAnalyzer.mm. The connected network's signal and
+// noise over the last minute (top left), a channel map per band from background scans (bottom left),
+// and a room map (right) placing the Mac from two hotspots in the room's corners, with the live
+// numbers as readouts. Everything runs on main except the scans (they block for seconds).
+// Network names need Location Services; the system asks on the first run.
+-(void) network_analyzer {
+    CGSize size = self.view1.drawableSize;
+    float aspect = size.width > 0 && size.height > 0 ? (float)(size.width / size.height) : 1.6f;
+    auto analyzer = std::make_shared<NetworkAnalyzer>(aspect);
+    if (!analyzer->iface) {
+        NSLog(@"network_analyzer: no Wi-Fi interface");
+        return;
+    }
+    for (const auto& v : analyzer->viewers()) pRender->viewers.push_back(v);
+    analyzer->request_location();
+    [self.appletToolbar addMenuWithIcon:@"rectangle.on.rectangle" title:@"View"
+                             itemTitles:@[@"Room map", @"Signals"] itemIcons:@[@"map", @"waveform"]
+                               onSelect:^(NSInteger i) { analyzer->show_page(i == 0 ? NetworkAnalyzer::kRoomMap : NetworkAnalyzer::kSignals); }];
+
+    dispatch_queue_t scan_queue = dispatch_queue_create("com.engine.network_analyzer.scan", DISPATCH_QUEUE_SERIAL);
+    AppletPanel* panel = self.appletPanel;
+    NSString* const kNetwork = @"Network", * const kChannel = @"Channel", * const kSignal = @"Signal",
+              * const kNoise = @"Noise", * const kSNR = @"SNR", * const kRate = @"Link rate",
+              * const kFound = @"Networks found", * const kLocation = @"Location";
+
+    SliderGroup ui(self);   // owner: main, where the loop runs
+    ui.section(@"Scanning");
+    matrix interval = ui.slider(@"Scan every (s)", 3.0f, 30.0f, 5.0f);
+    __block bool log_next = true;   // the first scan and every "Scan now" go to the log as a table
+    void (^scan_done)(void) = ^{
+        [panel setText:[NSString stringWithFormat:@"%zu", analyzer->latest.size()] forReadoutTitled:kFound];
+        if (log_next) netan::log_scan(analyzer->latest, netan::str(analyzer->iface.bssid));
+        log_next = false;
+    };
+    ui.button(@"Scan now", ^{
+        log_next = true;
+        analyzer->start_scan(scan_queue, scan_done);
+    });
+    for (NSString* title in @[kNetwork, kChannel, kSignal, kNoise, kSNR, kRate, kFound, kLocation])
+        [panel addReadoutWithTitle:title value:@"-"];
+
+    // Position. Calibrate: hold the Mac 1 m from a hotspot and press its button (sets its 1 m signal).
+    ui.section(@"Position");
+    matrix width = ui.slider(@"Room width (m)", 1.0f, 15.0f, 5.0f);
+    matrix depth = ui.slider(@"Room depth (m)", 1.0f, 15.0f, 4.0f);
+    matrix diagonal = ui.toggle(@"Hotspots in diagonal corners", false);   // default: both on the front wall
+    matrix path_n = ui.slider(@"Path-loss exponent n", 1.5f, 4.5f, 2.5f);
+    matrix smoothing = ui.slider(@"Smoothing", 0.0f, 0.95f, 0.6f);
+    NSMutableArray<NSString*>* kNames = [NSMutableArray array];   // blocks can't capture C arrays
+    for (const netan::AnchorInfo& a : netan::kAnchorInfo) [kNames addObject:@(a.title)];
+    std::array<matrix, netan::kAnchors> rssi_1m;
+    for (int i = 0; i < 2; ++i) {
+        rssi_1m[i] = ui.slider([NSString stringWithFormat:@"%@: signal at 1 m (dBm)", kNames[i]], -70.0f, -20.0f, -40.0f);
+        matrix leaf = rssi_1m[i];
+        ui.button([NSString stringWithFormat:@"Calibrate: I'm 1 m from %@", kNames[i]], ^{
+            float r = analyzer->anchor_rssi[i];
+            if (std::isnan(r)) { NSLog(@"network_analyzer: %@ not heard yet", kNames[i]); return; }
+            ui.set(leaf, r);
+        });
+    }
+
+    // The room's BITS AP as a third anchor: on the ceiling above the midpoint between the phones, so
+    // only its height is set. Calibrate standing right under it, where the distance is its height:
+    // rssi_1m = rssi + 10 n log10(height).
+    ui.section(@"BITS AP");
+    matrix use_ap = ui.toggle(@"Use the AP as a third anchor", true);
+    matrix ap_height = ui.slider(@"AP height above the Mac (m)", 0.0f, 5.0f, 1.8f);
+    rssi_1m[netan::kAP] = ui.slider(@"AP: signal at 1 m (dBm)", -70.0f, -10.0f, -35.0f);
+    matrix ap_leaf = rssi_1m[netan::kAP];
+    ui.button(@"Calibrate: I'm right under the AP", ^{
+        float r = analyzer->anchor_rssi[netan::kAP], h = std::max(*(float*)ap_height.buffer, 0.1f);
+        if (std::isnan(r)) { NSLog(@"network_analyzer: the AP isn't heard yet"); return; }
+        ui.set(ap_leaf, r + 10.0f * *(float*)path_n.buffer * std::log10(h));
+    });
+
+    NSString* const kFixA = @"Position A", * const kFixB = @"Position B", * const kFix3 = @"Position (3 anchors)";
+    for (NSString* name in kNames) [panel addReadoutWithTitle:name value:@"-"];
+    [panel addReadoutWithTitle:kFixA value:@"-"];
+    [panel addReadoutWithTitle:kFixB value:@"-"];
+    [panel addReadoutWithTitle:kFix3 value:@"-"];
+
+    __block double last_scan = -1e9;
+    [self attachToGCDQueue:^{
+        double now = CACurrentMediaTime();
+        if (now - last_scan >= *(float*)interval.buffer) {
+            last_scan = now;
+            analyzer->start_scan(scan_queue, scan_done);
+        }
+        NetworkAnalyzer::Sample s = analyzer->poll(now);
+        CWInterface* wifi = analyzer->iface;
+        [panel setText:wifi.ssid ?: @"(hidden)" forReadoutTitled:kNetwork];
+        [panel setText:[NSString stringWithFormat:@"%ld (%d MHz)", (long)wifi.wlanChannel.channelNumber,
+                        netan::width_mhz(wifi.wlanChannel.channelWidth)] forReadoutTitled:kChannel];
+        [panel setText:[NSString stringWithFormat:@"%.0f dBm", s.rssi] forReadoutTitled:kSignal];
+        [panel setText:[NSString stringWithFormat:@"%.0f dBm", s.noise] forReadoutTitled:kNoise];
+        [panel setText:[NSString stringWithFormat:@"%.0f dB", s.rssi - s.noise] forReadoutTitled:kSNR];
+        [panel setText:[NSString stringWithFormat:@"%.0f Mbps", wifi.transmitRate] forReadoutTitled:kRate];
+        [panel setText:@(analyzer->location_status().c_str()) forReadoutTitled:kLocation];
+
+        netan::PositionParams params{{*(float*)rssi_1m[0].buffer, *(float*)rssi_1m[1].buffer, *(float*)rssi_1m[2].buffer},
+                                     *(float*)path_n.buffer, *(float*)width.buffer, *(float*)depth.buffer,
+                                     *(float*)diagonal.buffer > 0.5f, *(float*)smoothing.buffer, *(float*)use_ap.buffer > 0.5f,
+                                     *(float*)ap_height.buffer};
+        NetworkAnalyzer::Position pos = analyzer->update_position(params);
+        for (int i = 0; i < netan::kAnchors; ++i)
+            [panel setText:pos.have[i] ? [NSString stringWithFormat:@"%.0f dBm → %.1f m%@", pos.rssi[i], pos.dist[i], pos.live[i] ? @" (live)" : @""]
+                                       : @"not heard" forReadoutTitled:kNames[i]];
+        bool both = pos.have[0] && pos.have[1];
+        NSString* note = pos.fix.met ? @"" : @" (circles don't meet)";
+        [panel setText:both ? [NSString stringWithFormat:@"(%.1f, %.1f) m%@", pos.fix.p[0].x, pos.fix.p[0].y, note] : @"-" forReadoutTitled:kFixA];
+        [panel setText:both ? [NSString stringWithFormat:@"(%.1f, %.1f) m%@", pos.fix.p[1].x, pos.fix.p[1].y, note] : @"-" forReadoutTitled:kFixB];
+        [panel setText:pos.have_fix3 ? [NSString stringWithFormat:@"(%.1f, %.1f) m, misfit %.1f m", pos.fix3.p.x, pos.fix3.p.y, pos.fix3.rms]
+                                     : (params.use_ap ? @"needs all three heard" : @"AP off") forReadoutTitled:kFix3];
+    } withFPS:4 onQueue:dispatch_get_main_queue()];
+}
+#endif
+
+#if !TARGET_OS_IPHONE
+-(void) network_position_point_cloud {
+    auto viewer = std::make_shared<Viewer>();
+    auto cloud = std::make_shared<PointCloudController>("scan");
+    viewer->nodes.push_back(cloud->node);
+    pRender->viewers.push_back(viewer);
+    
+    std::vector<matrix> data = matrix::pointsFromPLY("/Users/adityadude/Downloads/DLT7.ply", {{"x", "y", "z"}, {"red", "green", "blue"}});
+    matrix points = data[0];
+    matrix color = (data[1].astype(dtype::Float) / 255.0f).pad(0, 1, -1, matrix::scalar(1.0f));;
+    
+    points.printShape();
+    
+    cloud->update(points, color);
 }
 #endif
 
