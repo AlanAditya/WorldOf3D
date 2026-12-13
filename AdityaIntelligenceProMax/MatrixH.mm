@@ -84,6 +84,7 @@ typedef uint16_t uint16;
 #include "SOPs/Controllers.cpp"
 #include "SOPs/PlotterViewer.h"
 #include "SOPs/GraphViewer.cpp"
+#include "SOPs/Comp.cpp"
 //#include "FaceLandmarkWrapper.h"
 //#include <mediapipe/mediapipe/framework/calculator_graph.h>
 
@@ -10871,6 +10872,7 @@ struct Assets {
         id<MTLCommandQueue> CommandQueue;
         id<MTLRenderPipelineState> PlaneRenderPipelineState;
         id<MTLRenderPipelineState> InfiniteGridRenderPipelineState;
+        id<MTLRenderPipelineState> ShadowPipelineState;   // depth-only shadow pass (Viewer::prepare)
         id<MTLComputePipelineState> BasicComputePipelineState;
         id<MTLComputePipelineState> ClearPassPipelineState;
         id<MTLRenderPipelineState> BasicRenderPipelineState;
@@ -10883,7 +10885,7 @@ struct Assets {
         id<MTLRenderPipelineState> MeshPointCloudRenderPipelineState;
         id<MTLLibrary> library;
         NSMutableArray<id<MTLRenderPipelineState>>* customRenderPipelineStates;
-        id<MTLRenderPipelineState> predefinedRenderPipelineState[8];
+        id<MTLRenderPipelineState> predefinedRenderPipelineState[9];
         size_t width;
         size_t height;
         uint8_t sampleCount;
@@ -11128,6 +11130,10 @@ struct Assets {
     id<MTLFunction> DAGFragmentFunc = [library newFunctionWithName:@"DAGNodeFragmentShader"];
     MTLRenderPipelineDescriptor *dag_Desc = [[MTLRenderPipelineDescriptor alloc] init];
     [[dag_Desc colorAttachments][0] setPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    // Blend with the colour's alpha, like the line / point / edge pipelines: material.colors' A is opacity.
+    [[dag_Desc colorAttachments][0] setBlendingEnabled:YES];
+    [[dag_Desc colorAttachments][0] setSourceRGBBlendFactor:MTLBlendFactorSourceAlpha];
+    [[dag_Desc colorAttachments][0] setDestinationRGBBlendFactor:MTLBlendFactorOneMinusSourceAlpha];
     [dag_Desc setVertexDescriptor:nil]; // pure array buffer access
     [dag_Desc setVertexFunction:DAGVertexFunc];
     [dag_Desc setFragmentFunction:DAGFragmentFunc];
@@ -11139,8 +11145,17 @@ struct Assets {
     predefinedRenderPipelineState[1] = PointCloudNodeRenderPipelineState;
     predefinedRenderPipelineState[2] = BillboardNodeRenderPipelineState;
     predefinedRenderPipelineState[3] = DAGRenderPipelineState;
+
+    // Shadow pass (Viewer::prepare): depth only, into a single-sample Depth32Float shadow map.
+    MTLRenderPipelineDescriptor *shadow_Desc = [[MTLRenderPipelineDescriptor alloc] init];
+    [shadow_Desc setVertexFunction:[library newFunctionWithName:@"shadow_vertex"]];
+    [shadow_Desc setFragmentFunction:nil];
+    [shadow_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth32Float];
+    [shadow_Desc setRasterSampleCount:1];
+    ShadowPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:shadow_Desc error:&error];
     
     id<MTLFunction> DAGLineVertexFunc = [library newFunctionWithName:@"vertex_line3d"];
+    id<MTLFunction> DAGLineRoundVertexFunc = [library newFunctionWithName:@"vertex_line3d_round"];
     id<MTLFunction> DAGLineFragmentFunc = [library newFunctionWithName:@"fragment_line3d"];
     if (!DAGLineVertexFunc) {
         // Fallback for runtime compilation if file is not in Xcode target yet
@@ -11152,6 +11167,7 @@ struct Assets {
         if (src) {
             id<MTLLibrary> dynLib = [metalDevice newLibraryWithSource:src options:nil error:&error];
             DAGLineVertexFunc = [dynLib newFunctionWithName:@"vertex_line3d"];
+            DAGLineRoundVertexFunc = [dynLib newFunctionWithName:@"vertex_line3d_round"];
             DAGLineFragmentFunc = [dynLib newFunctionWithName:@"fragment_line3d"];
         }
     }
@@ -11170,6 +11186,10 @@ struct Assets {
     id<MTLRenderPipelineState> DAGLineRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:dagLine_Desc error:&error];
 
     predefinedRenderPipelineState[4] = DAGLineRenderPipelineState;
+
+    // 8: thick line with round joins and caps, same descriptor with vertex_line3d_round
+    [dagLine_Desc setVertexFunction:DAGLineRoundVertexFunc];
+    predefinedRenderPipelineState[8] = [metalDevice newRenderPipelineStateWithDescriptor:dagLine_Desc error:&error];
     
     id<MTLFunction> DAGPointCloudVertexFunc = [library newFunctionWithName:@"vertex_dag_pointcloud"];
     id<MTLFunction> DAGPointCloudFragmentFunc = [library newFunctionWithName:@"fragment_dag_pointcloud"];
@@ -11471,7 +11491,13 @@ struct Assets {
 //    passDescriptor.depthAttachment.loadAction = MTLLoadActionClear;
 //    passDescriptor.depthAttachment.storeAction = MTLStoreActionDontCare;
     passDescriptor.depthAttachment.clearDepth = 1.0;
-   
+
+    // Passes that must run before the main one (the viewers' shadow maps).
+    for (auto& v : viewers) if (v->visible) v->prepare(cmdBuffer, metalDevice, ShadowPipelineState);
+#if TARGET_OS_IPHONE
+    for (auto& v : pages) if (v->visible) v->prepare(cmdBuffer, metalDevice, ShadowPipelineState);
+#endif
+
     id<MTLRenderCommandEncoder> cmdEncoder = [cmdBuffer renderCommandEncoderWithDescriptor:passDescriptor];
 
 #if !TARGET_OS_IPHONE
@@ -11933,42 +11959,6 @@ struct Assets {
 @end
 #endif
 
-std::tuple<simd_float3, simd_float3, simd_float2> ray_from_screen_space(simd_float2 view_coords, simd_float2 view_bounds, Camera3D& cam) {
-    // Returns Ray origin , Ray direction, event location in view [-1.0f, 1.0f] (metal style coord)
-    simd_float2 metal_coords = (2 * view_coords / view_bounds) - 1;
-    simd_float4 metal_screen_space_coords_p1 = simd_make_float4(metal_coords.x, metal_coords.y, 0, 1);
-    simd_float4 metal_screen_space_coords_p2 = simd_make_float4(metal_coords.x, metal_coords.y, 1, 1);
-    simd_float4x4 invViewProj = simd_mul(cam.inverseViewMatrix, cam.inverseProjectionMatrix);
-    
-    //: Alternate Approach (causes float instability in p2 due to pre pultiplication of farP)
-//    simd_float4 metal_view_space_coords_p1 = simd_mul(renderer->cam.inverseProjectionMatrix, metal_screen_space_coords_p1* cam.nearP);
-//    simd_float4 metal_view_space_coords_p2 = simd_mul(renderer->cam.inverseProjectionMatrix, metal_screen_space_coords_p2* cam.farP);
-//    
-//    simd_float4 metal_world_space_coords_p1 = simd_mul(renderer->cam.inverseViewMatrix, metal_view_space_coords_p1);
-//    simd_float4 metal_world_space_coords_p2 = simd_mul(renderer->cam.inverseViewMatrix, metal_view_space_coords_p2);
-//    
-//    simd_float4 metal_world_space_coords_direct_p1 = simd_mul(invViewProj, metal_screen_space_coords_p1* cam.nearP);
-//    simd_float4 metal_world_space_coords_direct_p2 = simd_mul(invViewProj, metal_screen_space_coords_p2* cam.farP);
-    
-    
-    simd_float4 world_p1_homo = simd_mul(invViewProj, metal_screen_space_coords_p1);
-    simd_float4 world_p2_homo = simd_mul(invViewProj, metal_screen_space_coords_p2);
-    
-    // 4. THE CRITICAL STEP: Perspective Divide (Divide by W)
-    simd_float3 world_p1 = simd_make_float3(world_p1_homo.x / world_p1_homo.w,
-                                            world_p1_homo.y / world_p1_homo.w,
-                                            world_p1_homo.z / world_p1_homo.w);
-                                            
-    simd_float3 world_p2 = simd_make_float3(world_p2_homo.x / world_p2_homo.w,
-                                                world_p2_homo.y / world_p2_homo.w,
-                                                world_p2_homo.z / world_p2_homo.w);
-    
-    
-    
-    simd_float3 ray_origin = world_p1;
-    simd_float3 ray_direction = (world_p2 - world_p1);
-    return {ray_origin, ray_direction, metal_coords};
-}
 
 //simd_float3 ray_plane_dir(simd_float3 ray_origin, simd_float3 ray_dir, simd_float3 plane_norm, simd_float3 plane_point) {
 //    // r.n = d
@@ -12252,6 +12242,7 @@ std::tuple<simd_float3, simd_float3, simd_float2> ray_from_screen_space(simd_flo
     ViewerEvent viewer_event;
     viewer_event.type = MouseEvent::Drag;
     viewer_event.normalized_pos = pos;
+    viewer_event.prev_normalized_pos = prev_pos;
     viewer_event.delta = simd_make_float2(deltaX, deltaY);
     viewer_event.zoom_magnitude = 0.0f;
     viewer_event.ray_origin = ray_origin;
@@ -12326,6 +12317,7 @@ std::tuple<simd_float3, simd_float3, simd_float2> ray_from_screen_space(simd_flo
     ViewerEvent viewer_event;
     viewer_event.type = MouseEvent::Scroll;
     viewer_event.normalized_pos = pos;
+    viewer_event.prev_normalized_pos = prev_pos;
     viewer_event.delta = simd_make_float2(deltaX, deltaY);
     viewer_event.zoom_magnitude = 0.0f;
     viewer_event.ray_origin = ray_origin;
@@ -12456,6 +12448,7 @@ std::tuple<simd_float3, simd_float3, simd_float2> ray_from_screen_space(simd_flo
     ViewerEvent viewer_event;
     viewer_event.type = MouseEvent::Zoom;
     viewer_event.normalized_pos = pos;
+    viewer_event.prev_normalized_pos = pos;
     viewer_event.delta = simd_make_float2(0.0f, 0.0f);
     viewer_event.zoom_magnitude = magnification;
     viewer_event.ray_origin = ray_origin;
@@ -12531,6 +12524,7 @@ std::tuple<simd_float3, simd_float3, simd_float2> ray_from_screen_space(simd_flo
     ViewerEvent viewer_event;
     viewer_event.type = MouseEvent::Tap;
     viewer_event.normalized_pos = pos;
+    viewer_event.prev_normalized_pos = pos;
     viewer_event.zoom_magnitude = 0.0f;
     viewer_event.ray_origin = ray_origin;
     viewer_event.ray_dir = ray_direction;
@@ -12864,6 +12858,8 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 - (void) basics;
 - (void) point_cloud_environment;
 - (void) perlin_playground;
+-(void) bug_test;
+- (void) gravity_sim;
 
 @property (nonatomic, strong) NSMutableArray *activeTimers;
 @end
@@ -13006,6 +13002,24 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 // Slider demo (UI/MatrixSliders.h): the graph is built once. The noise sliders are tracked
 // perlin() parameters, the colour sliders are plain arithmetic inputs; moving any of them
 // re-runs only the dirty path and republishes the image.
+
+-(void) bug_test {
+    auto v = std::make_shared<Viewer>();
+    auto s = std::make_shared<SphereController>("Sphere");
+    
+    matrix pn = matrix::perlin({100, 100}).unsqueeze(-1);
+    matrix earth_map = pn * matrix{0.0f, 1.0f, 0.0f, 1.0f} + (1-pn) * matrix{1.0f, 0.0f, 0.0f, 1.0f};
+    
+    matrix img = earth_map * 255.0f;
+//    [pRender updateBaseImageV2:img];
+    
+    earth_map.eval_metal();
+    s->node->material.texture = img.ToMTLTexture();
+    s->node->material.has_texture = true;
+    v->nodes.push_back(s->node);
+    pRender->viewers.push_back(v);
+    
+}
 - (void) perlin_playground {
     SliderGroup ui(self);
     ui.section(@"Noise");
@@ -13089,7 +13103,7 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
     auto earth_texture = noise * matrix::of({0.0f, 0.0f, 1.0f, 1.0f}) + (1-noise) * matrix::of({0.0f, 1.0f, 0.0f, 1.0f});
     sphere_controller->node->material.has_texture = true;
     [pRender updateBaseImageV2:earth_texture];
-    sphere_controller->node->material.texture = earth_texture.ToMTLTexture();
+    sphere_controller->node->material.texture = (earth_texture * 255).astype(dtype::UInt8).ToMTLTexture();
 //    earth_texture = earth_texture * 255.0f;
 
 //    sphere_controller->node->material.colors = matrix::of({0.0f, 0.0f, 1.0f, 1.0f});
@@ -13174,6 +13188,46 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
         matrix image = matrix::stack({channel, channel, channel, channel.ones() * 255}, -1);
         [pRender updateBaseImageV2:image];
     } withFPS:30];
+}
+
+- (void) gravity_sim {
+    uint32_t N = 10000;
+    matrix r = matrix::rand({N}) * 10.0f;
+    matrix t = matrix::rand({N}) * 2 * M_PI;
+    matrix z = ( matrix::rand({N}) - 0.5f ) * 0.5f;
+
+    __block matrix colour = get_colormap_inferno(r / 10.f);
+    colour = matrix::concat({colour, matrix::ones({N, 1})}, -1);
+
+    __block matrix p = matrix::stack({r * matrix::cos(t), z, r * matrix::sin(t)}, -1);
+    __block matrix v = matrix::stack({-1.0f * r * matrix::sin(t), r.zeros(), r * matrix::cos(t)}, -1);
+    
+    std::shared_ptr<Viewer> viewer = std::make_shared<Viewer>(  );
+    std::shared_ptr<PointCloudController> cloud_cont = std::make_shared<PointCloudController>("pointC");
+    viewer->nodes.push_back(cloud_cont->node);
+    pRender->viewers.push_back(viewer);
+    constexpr float eps = 0.1f;
+    
+    [self attachContinuousLoop:^{
+        matrix dr = p.unsqueeze(0) - p.unsqueeze(1);
+        matrix s = (dr * dr).sum(-1, true) + eps * eps;
+        matrix denom = s * matrix::sqrt(s);
+
+        matrix a = (dr / denom).sum(1);
+
+        matrix mag = (p * p).sum(-1);
+        v = v + a * 0.01f;
+        p = p + v * 0.01f;
+        colour = get_colormap_inferno(mag / mag.mean());
+        colour = matrix::concat({colour, matrix::ones({N, 1})}, -1);
+
+        colour.printShape();
+        p.eval_metal();
+        v.eval_metal();
+        p.releaseTape();
+        v.releaseTape();
+        cloud_cont->update(p, colour);
+    }];
 }
 
 -(void) resampler_tester {
@@ -13366,7 +13420,7 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 
 -(void) plot_EDs {
     
-    matrix x = matrix::linespace(0.0f, 10.0f, 1000);
+//    matrix x = matrix::linespace(0.0f, 10.0f, 1000);
 //    matrix y = Ed3(x, 2.0f);
 //    
 //    matrix y1 = Ed3(x, 5.0f);
@@ -13377,9 +13431,14 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
     auto graph_viewer = std::make_shared<GraphViewer>();
 //    graph_viewer->add_child(graph_controller.node, 0);
     pRender->viewers.push_back(graph_viewer);
-    graph_viewer->render_graph(x, x + matrix::perlin({1000}), {1.0f, 0.0f, 0.0f, 1.0f}, 0.001);
+//    graph_viewer->render_graph(x, x + matrix::perlin({1000}), {1.0f, 0.0f, 0.0f, 1.0f}, 0.001);
+    
+    matrix x = matrix::linespace(-10, 10, 20'000, dtype::Float);
+    auto y = matrix::exp(- 1 * x * x);
+    graph_viewer->plot(x, y);
     
 }
+
 
 // A small network (1 -> 32 -> 32 -> 1, tanh) learning a noisy sin
 -(void) sine_fit {

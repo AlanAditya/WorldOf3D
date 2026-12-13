@@ -229,7 +229,7 @@ struct _3D_Editor: View {
                     guard !Self.hasAppeared else { return }
                     Self.hasAppeared = true
                     print("BBBB")
-                    inteligence.wave_sim()
+                    inteligence.gravity_sim()   // kitti_replay(): the standard (std::vector) one
                 }
             VSplitView {
                 

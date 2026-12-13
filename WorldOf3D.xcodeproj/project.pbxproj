@@ -1329,10 +1329,15 @@
 				matrix/primitives.cpp,
 				primitives.cpp,
 				Problem.cpp,
+				SOPs/Comp.cpp,
 				SOPs/Controllers.cpp,
 				SOPs/GeoNode.cpp,
 				SOPs/GraphViewer.cpp,
+				SOPs/HistogramViewer.cpp,
+				SOPs/Keys_and_Curves.cpp,
 				SOPs/MeshPrimitives.cpp,
+				SOPs/Plot3DViewer.cpp,
+				SOPs/PlotGrid.cpp,
 				SOPs/Viewer.cpp,
 			);
 			target = AB1BE7242D7DE4DB00D29037 /* AdityaIntelligenceProMax */;
