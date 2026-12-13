@@ -506,14 +506,3 @@ std::function<matrix(matrix)> matrix::grad_gpu(std::function<matrix(matrix)> fun
     };
 }
 
-// matrix::grad_graph_gpu, retired: the jit of a grad does the same, e.g.
-//     matrix::jit_graph_gpu(matrix::grad([](matrix x) { return f(x).sum(); }), sample)
-// Kept as that jit for old callers: like build_grad_graph, it seeds a non-scalar output with ones
-// (the gradient of its sum), where matrix::grad requires a scalar.
-std::function<matrix(matrix)> matrix::grad_graph_gpu(std::function<matrix(matrix)> func, const matrix& sample, bool stage_io) {
-    return jit_graph_gpu([func](matrix x) { matrix out = func(x); return build_grad_graph(out, x); }, sample, stage_io);
-}
-
-std::function<std::vector<matrix>(std::vector<matrix>)> matrix::grad_graph_gpu(std::function<std::vector<matrix>(std::vector<matrix>)> func, const std::vector<matrix>& sample_inputs, bool stage_io) {
-    return multi_jit_graph_gpu([func](std::vector<matrix> xs) { std::vector<matrix> outs = func(xs); return build_grad_graph(outs, xs); }, sample_inputs, stage_io);
-}

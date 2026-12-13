@@ -15590,7 +15590,7 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
         matrix diff = (I - w.dot(x));
         return (diff * diff).sum();
     };
-    auto grad = matrix::grad_graph_gpu(loss, w.zeros());
+    auto grad = matrix::jit_graph_gpu(matrix::grad(loss), w.zeros());
 
     {
         Timer time;
@@ -15834,7 +15834,8 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
     printf("cross(a, b) Metal:\n");
     cross_res_gpu.print();
     
-    auto grad_fn = matrix::grad_graph_gpu(test_cross_fn, {cross_a.zeros(), cross_b.zeros()});
+    auto grad_fn = matrix::multi_jit_graph_gpu(matrix::grad([&](std::vector<matrix> v) { return test_cross_fn(v)[0].sum(); }),
+                                               {cross_a.zeros(), cross_b.zeros()});
     std::vector<matrix> grad_res = grad_fn({cross_a, cross_b});
     printf("cross VJP d(a) Metal:\n");
     grad_res[0].print();
@@ -15972,7 +15973,7 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
     output2.print();
     
     matrix slope_sample = matrix::scalar(0.5f);
-    auto grad = matrix::grad_graph_gpu(loss, slope_sample);
+    auto grad = matrix::jit_graph_gpu(matrix::grad([&](matrix m) { return loss(m).sum(); }), slope_sample);
     
     matrix slope = matrix::scalar(0.5f);
     for (int i = 0; i < 5; i++) {
@@ -16083,7 +16084,7 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
     
     neuron_loss(W_learned).print();
     
-    auto W_grad_fn = matrix::grad_graph_gpu(neuron_loss, W_learned_sample);
+    auto W_grad_fn = matrix::jit_graph_gpu(matrix::grad([&](matrix W) { return neuron_loss(W).sum(); }), W_learned_sample);
     
     
     
@@ -16169,7 +16170,7 @@ static simd_float4x4 kitti_box_to_view(const bbox::Box& b) {
     };
     
     std::vector<matrix> sample_params = {matrix::scalar(0.0f), matrix::scalar(0.0f)};
-    auto multi_grad_fn = matrix::grad_graph_gpu(multi_loss, sample_params);
+    auto multi_grad_fn = matrix::multi_jit_graph_gpu(matrix::grad([&](std::vector<matrix> p) { return multi_loss(p)[0].sum(); }), sample_params);
     
     std::vector<matrix> learned_params = {matrix::scalar(0.0f), matrix::scalar(0.0f)};
     
