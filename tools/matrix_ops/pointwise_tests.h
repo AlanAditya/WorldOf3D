@@ -91,6 +91,9 @@ inline std::vector<matrix> run(const std::function<void(matrix&)>& invalidate,
         for (const auto& value : cases)
             require(cpu_dims(value) == rank, "incorrect CPU dimension specialization");
         outputs.insert(outputs.end(), cases.begin(), cases.end());
+        // + - * / on the same ranks: one strided and one contiguous operand, so nothing collapses.
+        matrix other = input.transpose(order) + 1.0f;
+        for (const matrix& value : {input + other, input - other, input * other, input / other}) outputs.push_back(value);
     }
     for (auto& out : outputs) {
         out.compile_cpu(); out.execute_cpu();
