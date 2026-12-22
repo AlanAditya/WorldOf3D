@@ -31,7 +31,7 @@ static void expect_throw(const char* name, const std::function<void()>& body) {
 }
 static bool near(float a, float b) { return std::fabs(a - b) < 1e-3f * (1 + std::fabs(b)); }
 static bool all_near(const matrix& m, const std::function<float(size_t)>& ref) {
-    matrix c = m.astype(m.type, true); c.eval_cpu();   // contiguous view of whatever strides m has
+    matrix c = matrix::contiguous(m); c.eval_cpu();   // contiguous view of whatever strides m has
     const float* p = (const float*)c.buffer;
     for (size_t i = 0; i < c.total_size; i++) if (!near(p[i], ref(i))) { printf("    [%zu] got %f want %f\n", i, p[i], ref(i)); return false; }
     return true;
@@ -243,8 +243,8 @@ int main(int argc, char** argv) { @autoreleasepool {
         matrix p0 = matrix::randn({P, 3}); p0.eval_cpu();
         matrix v0 = matrix::zeros({P, 3}); v0.eval_cpu();
         auto fj = matrix::multi_jit_graph_gpu(f, {p0.ones(), v0.ones()});
-        matrix p = p0.astype(dtype::Float, true), v = v0.astype(dtype::Float, true);
-        matrix rp = p0.astype(dtype::Float, true), rv = v0.astype(dtype::Float, true);
+        matrix p = matrix::contiguous(p0, true), v = matrix::contiguous(v0, true);
+        matrix rp = matrix::contiguous(p0, true), rv = matrix::contiguous(v0, true);
         p.eval_cpu(); v.eval_cpu(); rp.eval_cpu(); rv.eval_cpu();
         p.releaseTape(); v.releaseTape(); rp.releaseTape(); rv.releaseTape();
         for (int frame = 0; frame < 20; frame++) { @autoreleasepool {
@@ -256,7 +256,7 @@ int main(int argc, char** argv) { @autoreleasepool {
             for (auto& r : ref) r.eval_cpu();
             rp = ref[0]; rv = ref[1]; rp.releaseTape(); rv.releaseTape();
             auto same = [](const matrix& x, const matrix& y) {
-                matrix cx = x.astype(x.type, true), cy = y.astype(y.type, true); cx.eval_cpu(); cy.eval_cpu();
+                matrix cx = matrix::contiguous(x), cy = matrix::contiguous(y); cx.eval_cpu(); cy.eval_cpu();
                 for (size_t k = 0; k < cx.total_size; k++)
                     if (!near(((float*)cx.buffer)[k], ((float*)cy.buffer)[k])) return false;
                 return true;
@@ -342,6 +342,39 @@ int main(int argc, char** argv) { @autoreleasepool {
         auto d = g({a, b}); d[0].eval_metal(); d[1].eval_metal();
         check(all_near(d[0], [&](size_t k) { return float(3 + k); }), "grad multi d0");
         check(all_near(d[1], [&](size_t k) { return float(i + k); }), "grad multi d1");
+    });
+    // The same matrix passed twice, or one parameter built from another: one partial per parameter.
+    if (run("grad_aliased")) leak_loop("grad of f(t, t) and f(t, 2t), no jit", 50, [&](int i) {
+        auto f = [](std::vector<matrix> v) { return (v[0] * v[0] * v[1]).sum(); };
+        matrix x = ramp(N, i), t = x * 0.01f;
+        x.begin_refcount();   // so {x, x} shares one buffer
+        auto t_at = [i](size_t k) { return 0.01f * (i + k); };
+        auto leaf = matrix::grad(f)({x, x}), same = matrix::grad(f)({t, t}), dep = matrix::grad(f)({t, t * 2.0f});
+        for (auto* g : {&leaf, &same, &dep}) for (auto& d : *g) d.eval_metal();
+        check(all_near(leaf[0], [&](size_t k) { return 2.0f * (i + k) * (i + k); }) && all_near(leaf[1], [&](size_t k) { return float(i + k) * (i + k); }), "f(x, x), plain x");
+        check(all_near(same[0], [&](size_t k) { return 2 * t_at(k) * t_at(k); }) && all_near(same[1], [&](size_t k) { return t_at(k) * t_at(k); }), "f(t, t)");
+        check(all_near(dep[0], [&](size_t k) { return 4 * t_at(k) * t_at(k); }) && all_near(dep[1], [&](size_t k) { return t_at(k) * t_at(k); }), "f(t, 2t)");
+        // d2/da2 (a a b) + d2/db2 = 2b, with a and b the same matrix
+        matrix lap = matrix::laplacian(f)({t, t}); lap.eval_metal();
+        check(all_near(lap, [&](size_t k) { return 2 * t_at(k); }), "laplacian f(t, t)");
+    });
+    if (run("copy_contiguous")) leak_loop("copy and contiguous", 60, [&](int i) {
+        matrix x = ramp(N, i).reshape(32, 32); x.eval_cpu();
+        matrix c = matrix::copy(x), packed = matrix::contiguous(x), deep = matrix::contiguous(x, true), t = matrix::contiguous(x.T());
+        matrix s = matrix::contiguous(x.slice({R(2, 30), R(1, 9)})), again = matrix::contiguous(c, true);
+        for (auto* m : {&c, &packed, &deep, &t, &s, &again}) { if (i % 2) m->eval_metal(); else m->eval_cpu(); }
+        x.eval_cpu();
+        check(c.buffer == x.buffer && c.tape != x.tape, "copy: a new node on the same memory");
+        check(packed.buffer == x.buffer && packed.tape == x.tape, "contiguous: a packed input comes back as is");
+        check(deep.buffer != x.buffer && again.buffer != x.buffer && t.buffer != x.buffer, "contiguous: copies own their memory");
+        check(!(t.flags & NON_CONTIGUOUS_FLAG) && !(s.flags & NON_CONTIGUOUS_FLAG), "contiguous: the copy is packed");
+        const float *tp = (float*)t.buffer, *sp = (float*)s.buffer, *dp = (float*)deep.buffer;
+        bool ok = true;
+        for (int r = 0; r < 32; r++) for (int k = 0; k < 32; k++) ok = ok && tp[r * 32 + k] == i + k * 32 + r && dp[r * 32 + k] == i + r * 32 + k;
+        for (int r = 0; r < 28; r++) for (int k = 0; k < 8; k++) ok = ok && sp[r * 8 + k] == i + (r + 2) * 32 + k + 1;
+        check(ok, "contiguous values");
+        c = c * 0.0f; c.eval_cpu();   // a copied slice or node is a handle: assigning rebinds it
+        check(((float*)x.buffer)[5] == i + 5, "assigning to a copy leaves the source alone");
     });
     printf(bad ? "%d FAILURES\n" : "all passed\n", bad);
     return bad != 0;
