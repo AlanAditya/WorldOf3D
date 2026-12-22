@@ -2,7 +2,7 @@
 // values on CPU and Metal, and a flat heap across repeated calls. Covers view tails (transpose, slice),
 // a tail that is the input, tape samples, strided and offset-slice inputs, slices inside the graph,
 // nested calls, shared nodes, outputs read by other outputs and dropped siblings in multi-output
-// graphs; the cases that need a copy throw by default and are run again with stage_io = true. Link against the standalone
+// graphs, and gradients through a compiled call; the cases that need a copy throw by default and are run again with stage_io = true. Link against the standalone
 // matrix target (.agents/RunningMatrixStandalone.md); pass a case name to run one case. Also run it
 // under AddressSanitizer (the heap check is skipped there: ASan's quarantine keeps freed memory in use)
 // and with MTL_DEBUG_LAYER=1. See .agents/MemoryManagement.md §8.2-8.3.
@@ -343,6 +343,85 @@ int main(int argc, char** argv) { @autoreleasepool {
         check(all_near(d[0], [&](size_t k) { return float(3 + k); }), "grad multi d0");
         check(all_near(d[1], [&](size_t k) { return float(i + k); }), "grad multi d1");
     });
+    // Gradients through a compiled call (not a jit of grad): each value is checked against the closed form.
+    if (run("grad_through")) leak_loop("grad through a jit", 100, [&](int i) {
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { return x * x; }, matrix::zeros({N}));
+        matrix x = ramp(N, i);
+        matrix d = matrix::grad([&](matrix v) { return fn(v).sum(); })(x);
+        if (i % 2) d.eval_metal(); else d.eval_cpu();
+        check(all_near(d, [&](size_t k) { return 2.0f * (i + k); }), "grad through values");
+    });
+    if (run("grad_through_chain")) leak_loop("grad of sum(fn(fn(x))^2)", 50, [&](int i) {
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { return matrix::sin(x) * 2.0f; }, matrix::zeros({N}));
+        matrix x = ramp(N, i) * 0.01f;
+        matrix d = matrix::grad([&](matrix v) { matrix y = fn(fn(v)); return (y * y).sum(); })(x);
+        d.eval_metal();
+        check(all_near(d, [&](size_t k) { float a = 0.01f * (i + k), b = 2 * std::sin(a);
+            return 2 * (2 * std::sin(b)) * 2 * std::cos(b) * 2 * std::cos(a); }), "chain values");
+    });
+    if (run("grad_through_two_calls")) leak_loop("grad of fn(x) * fn(3x)", 50, [&](int i) {
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { return x * x; }, matrix::zeros({N}));
+        matrix x = ramp(N, i) * 0.01f;
+        matrix d = matrix::grad([&](matrix v) { return (fn(v) * fn(v * 3.0f)).sum(); })(x);
+        d.eval_metal();
+        check(all_near(d, [&](size_t k) { float a = 0.01f * (i + k); return 36 * a * a * a; }), "two calls values");
+    });
+    if (run("grad_through_multi")) leak_loop("grad through a multi jit, both outputs", 50, [&](int i) {
+        static auto fn = matrix::multi_jit_graph_gpu([](std::vector<matrix> v) { return std::vector<matrix>{v[0] * v[1], v[0] + v[1] * v[1]}; },
+                                                     {matrix::zeros({N}), matrix::zeros({N})});
+        matrix a = ramp(N, i), b = ramp(N, 3);
+        auto d = matrix::grad([&](std::vector<matrix> v) { auto o = fn(v); return (o[0] * 2.0f + o[1]).sum(); })({a, b});
+        d[0].eval_metal(); d[1].eval_metal();
+        check(all_near(d[0], [&](size_t k) { return 2.0f * (3 + k) + 1; }), "multi d0");
+        check(all_near(d[1], [&](size_t k) { return 2.0f * (i + k) + 2.0f * (3 + k); }), "multi d1");
+    });
+    if (run("grad_through_multi_aliased")) leak_loop("grad of fn(x, x) and fn(x, 2x)", 50, [&](int i) {
+        static auto fn = matrix::multi_jit_graph_gpu([](std::vector<matrix> v) { return std::vector<matrix>{v[0] * v[0] * v[1]}; },
+                                                     {matrix::zeros({N}), matrix::zeros({N})});
+        matrix x = ramp(N, i) * 0.01f;
+        matrix same = matrix::grad([&](matrix v) { return fn({v, v})[0].sum(); })(x);
+        matrix dependent = matrix::grad([&](matrix v) { return fn({v, v * 2.0f})[0].sum(); })(x);
+        same.eval_metal(); dependent.eval_metal();
+        check(all_near(same, [&](size_t k) { float a = 0.01f * (i + k); return 3 * a * a; }), "fn(x, x) values");
+        check(all_near(dependent, [&](size_t k) { float a = 0.01f * (i + k); return 6 * a * a; }), "fn(x, 2x) values");
+    });
+    if (run("grad_through_second")) leak_loop("second derivative through a jit", 50, [&](int i) {
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { return x * x * x; }, matrix::zeros({N}));
+        matrix x = ramp(N, i);
+        matrix d = matrix::laplacian([&](std::vector<matrix> v) { return fn(v[0]).sum(); })({x});
+        d.eval_metal();
+        check(all_near(d, [&](size_t k) { return 6.0f * (i + k); }), "second derivative values");
+    });
+    if (run("grad_through_in_jit")) leak_loop("jit of a grad through a jit", 50, [&](int i) {
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { return x * x; }, matrix::zeros({N}));
+        static auto g = matrix::jit_graph_gpu(matrix::grad([](matrix v) { matrix y = fn(v); return (y * y).sum(); }), matrix::zeros({N}));
+        matrix x = ramp(N, i) * 0.01f; matrix d = g(x); d.eval_metal();
+        check(all_near(d, [&](size_t k) { float a = 0.01f * (i + k); return 4 * a * a * a; }), "jit(grad(jit)) values");
+    });
+    if (run("grad_through_slice")) leak_loop("grad through a jit of a slice it reassigns", 50, [&](int i) {
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { x = x * x; return x * 3.0f; }, matrix::zeros({N}));
+        matrix big = ramp(2 * N, i);
+        matrix d = matrix::grad([&](matrix v) { return fn(v.slice(R(100, 100 + N), 0)).sum(); })(big);
+        d.eval_metal();
+        check(all_near(d, [&](size_t k) { return k >= 100 && k < size_t(100 + N) ? 6.0f * (i + k) : 0.0f; }), "slice grad values");
+        check(all_near(big, [&](size_t k) { return float(i + k); }), "the input is left alone");
+    });
+    if (run("grad_through_layouts")) leak_loop("grad through a staged jit, transposed in and out", 50, [&](int i) {
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { return (x * x).transpose({1, 0}); }, matrix::zeros({32, 32}), true);
+        matrix x = ramp(N, i).reshape(32, 32), w = ramp(N, 1).reshape(32, 32);
+        matrix d = matrix::grad([&](matrix v) { return (fn(v.transpose({1, 0})) * w).sum(); })(x);
+        d.eval_metal();
+        check(all_near(d, [&](size_t k) { return 2.0f * (i + k) * (1 + k); }), "layout values");
+    });
+    if (run("grad_through_shapes")) leak_loop("grad through a jit, 1 element and 6D", 20, [&](int i) {
+        static auto one = matrix::jit_graph_gpu([](matrix x) { return x * x; }, matrix::zeros({1}));
+        static auto six = matrix::jit_graph_gpu([](matrix x) { return x * x; }, matrix::zeros({2, 2, 2, 2, 2, 2}));
+        matrix a = ramp(1, i), b = ramp(64, i).reshape(std::vector<size_m>{2, 2, 2, 2, 2, 2});
+        matrix da = matrix::grad([&](matrix v) { return one(v); })(a), db = matrix::grad([&](matrix v) { return six(v).reshape(64).sum(0); })(b);
+        da.eval_metal(); db.eval_metal();
+        check(all_near(da, [&](size_t k) { return 2.0f * i; }), "one element values");
+        check(all_near(db, [&](size_t k) { return 2.0f * (i + k); }), "6D values");
+    });
     // The same matrix passed twice, or one parameter built from another: one partial per parameter.
     if (run("grad_aliased")) leak_loop("grad of f(t, t) and f(t, 2t), no jit", 50, [&](int i) {
         auto f = [](std::vector<matrix> v) { return (v[0] * v[0] * v[1]).sum(); };
@@ -375,6 +454,14 @@ int main(int argc, char** argv) { @autoreleasepool {
         check(ok, "contiguous values");
         c = c * 0.0f; c.eval_cpu();   // a copied slice or node is a handle: assigning rebinds it
         check(((float*)x.buffer)[5] == i + 5, "assigning to a copy leaves the source alone");
+    });
+    if (run("nested_tail")) leak_loop("jit whose output is another jit's", 50, [&](int i) {
+        static auto in = matrix::jit_graph_gpu([](matrix x) { return x * x; }, matrix::zeros({N}));
+        static auto fn = matrix::jit_graph_gpu([](matrix x) { return in(x + 1.0f); }, matrix::zeros({N}));
+        matrix a = ramp(N, i), b = ramp(N, 2 * i);
+        matrix y = fn(a), z = fn(b); y.eval_metal(); z.eval_metal();
+        check(all_near(y, [&](size_t k) { return float(i + k + 1) * (i + k + 1); }), "nested tail values");
+        check(all_near(z, [&](size_t k) { return float(2 * i + k + 1) * (2 * i + k + 1); }), "nested tail, second call");
     });
     printf(bad ? "%d FAILURES\n" : "all passed\n", bad);
     return bad != 0;
