@@ -875,8 +875,9 @@ public:
             out_mat.refCount->fetch_add(1, std::memory_order_relaxed);
         } else {
             // If mat was "raw", initialize the counter for both
-            out_mat.refCount = new std::atomic<uint32_t>(2);
-            mat.refCount = out_mat.refCount;
+            BufferCount* count = new BufferCount(2, mat.buffer);
+            out_mat.refCount = count;
+            mat.refCount = count;
         }
 
         return out_mat; // Don't forget to return!
