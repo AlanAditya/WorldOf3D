@@ -10883,6 +10883,9 @@ struct Assets {
 };
 
 
+// The views' depth buffer. Every pipeline drawn into them must use the same format.
+static const MTLPixelFormat kViewDepthFormat = MTLPixelFormatDepth32Float;
+
 @interface Renderer : NSObject<MTKViewDelegate>
 {
     @public
@@ -11003,7 +11006,7 @@ struct Assets {
     [desc setVertexDescriptor:VertexDesc];
     [desc setVertexFunction:planeVertexFunc];
     [desc setFragmentFunction:planeFragmentFunc];
-    [desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [desc setRasterSampleCount:sampleCount];
     PlaneRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:desc error:&error];
     
@@ -11023,7 +11026,7 @@ struct Assets {
     colorAttachment.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     [InfiniteGridDesc setVertexFunction:InfiniteGridVertexFunc];
     [InfiniteGridDesc setFragmentFunction:InfiniteGridFragmentFunc];
-    [InfiniteGridDesc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [InfiniteGridDesc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [InfiniteGridDesc setRasterSampleCount:sampleCount];
     InfiniteGridRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:InfiniteGridDesc error:&error];
     
@@ -11037,7 +11040,7 @@ struct Assets {
     [basic_desc setVertexDescriptor:basicVertexDesc];
     [basic_desc setVertexFunction:basicVertexFunc];
     [basic_desc setFragmentFunction:basicFragmentFunc];
-    [basic_desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [basic_desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [basic_desc setRasterSampleCount:sampleCount];
     BasicRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:basic_desc error:&error];
     
@@ -11057,7 +11060,7 @@ struct Assets {
     [instancedDesc setVertexDescriptor:basicVertexDesc];
     [instancedDesc setVertexFunction:instanceVertexFunc];
     [instancedDesc setFragmentFunction:instanceFragmentFunc];
-    [instancedDesc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [instancedDesc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [instancedDesc setRasterSampleCount:sampleCount];
     // Create the pipeline state object
     instanceRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:instancedDesc error:&error];
@@ -11074,7 +11077,7 @@ struct Assets {
     [pointCloudDesc setVertexDescriptor:pointCloudVertexDesc];
     [pointCloudDesc setVertexFunction:pointCloudVertexFunc];
     [pointCloudDesc setFragmentFunction:pointCloudFragmentFunc];
-    [pointCloudDesc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [pointCloudDesc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [pointCloudDesc setRasterSampleCount:sampleCount];
     // Create the pipeline state object
     PointCloudRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:pointCloudDesc error:&error];
@@ -11088,7 +11091,7 @@ struct Assets {
     [meshPointCloud_desc setVertexDescriptor:basicVertexDesc];
     [meshPointCloud_desc setVertexFunction:meshPointCloudVertexFunc];
     [meshPointCloud_desc setFragmentFunction:meshPointCloudFragmentFunc];
-    [meshPointCloud_desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [meshPointCloud_desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [meshPointCloud_desc setRasterSampleCount:sampleCount];
     MeshPointCloudRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:meshPointCloud_desc error:&error];
     
@@ -11100,7 +11103,7 @@ struct Assets {
     [lighting_desc setVertexDescriptor:basicVertexDesc];
     [lighting_desc setVertexFunction:lightingVertexFunc];
     [lighting_desc setFragmentFunction:lightingFragmentFunc];
-    [lighting_desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [lighting_desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [lighting_desc setRasterSampleCount:sampleCount];
     LightingRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:lighting_desc error:&error];
     
@@ -11112,7 +11115,7 @@ struct Assets {
     [node_Desc setVertexDescriptor:basicVertexDesc];
     [node_Desc setVertexFunction:NodeVertexFunc];
     [node_Desc setFragmentFunction:lightingFragmentFunc];
-    [node_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [node_Desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [node_Desc setRasterSampleCount:sampleCount];
     
     // Create the pipeline state object
@@ -11127,7 +11130,7 @@ struct Assets {
     [pointCloudDesc setVertexDescriptor:pointCloudVertexDesc];
     [pointCloudDesc setVertexFunction:pointCloudNodeVertexFunc];
     [pointCloudDesc setFragmentFunction:pointCloudFragmentFunc];
-    [pointCloudDesc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [pointCloudDesc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [pointCloudDesc setRasterSampleCount:sampleCount];
     // Create the pipeline state object
     id<MTLRenderPipelineState> PointCloudNodeRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:pointCloudDesc error:&error];
@@ -11140,7 +11143,7 @@ struct Assets {
     [node_billboard_Desc setVertexDescriptor:basicVertexDesc];
     [node_billboard_Desc setVertexFunction:BillboardNodeVertexFunc];
     [node_billboard_Desc setFragmentFunction:lightingFragmentFunc];
-    [node_billboard_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [node_billboard_Desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [node_billboard_Desc setRasterSampleCount:sampleCount];
     id<MTLRenderPipelineState> BillboardNodeRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:node_billboard_Desc error:&error];
 
@@ -11155,7 +11158,7 @@ struct Assets {
     [dag_Desc setVertexDescriptor:nil]; // pure array buffer access
     [dag_Desc setVertexFunction:DAGVertexFunc];
     [dag_Desc setFragmentFunction:DAGFragmentFunc];
-    [dag_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [dag_Desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [dag_Desc setRasterSampleCount:sampleCount];
     id<MTLRenderPipelineState> DAGRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:dag_Desc error:&error];
 
@@ -11199,7 +11202,7 @@ struct Assets {
     [dagLine_Desc setVertexDescriptor:nil]; // pure array buffer access
     [dagLine_Desc setVertexFunction:DAGLineVertexFunc];
     [dagLine_Desc setFragmentFunction:DAGLineFragmentFunc];
-    [dagLine_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [dagLine_Desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [dagLine_Desc setRasterSampleCount:sampleCount];
     id<MTLRenderPipelineState> DAGLineRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:dagLine_Desc error:&error];
 
@@ -11233,7 +11236,7 @@ struct Assets {
     [dagPointCloud_Desc setVertexDescriptor:nil]; // pure array buffer access
     [dagPointCloud_Desc setVertexFunction:DAGPointCloudVertexFunc];
     [dagPointCloud_Desc setFragmentFunction:DAGPointCloudFragmentFunc];
-    [dagPointCloud_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [dagPointCloud_Desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [dagPointCloud_Desc setRasterSampleCount:sampleCount];
     id<MTLRenderPipelineState> DAGPointCloudRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:dagPointCloud_Desc error:&error];
     
@@ -11262,7 +11265,7 @@ struct Assets {
     [dagEdge_Desc setVertexDescriptor:nil]; // pure array buffer access
     [dagEdge_Desc setVertexFunction:DAGEdgeVertexFunc];
     [dagEdge_Desc setFragmentFunction:DAGEdgeFragmentFunc];
-    [dagEdge_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [dagEdge_Desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [dagEdge_Desc setRasterSampleCount:sampleCount];
     id<MTLRenderPipelineState> DAGEdgeRenderPipelineState = [metalDevice newRenderPipelineStateWithDescriptor:dagEdge_Desc error:&error];
     
@@ -11292,7 +11295,7 @@ struct Assets {
     [dagLabel_Desc setVertexDescriptor:nil]; // pure array buffer access
     [dagLabel_Desc setVertexFunction:DAGLabelVertexFunc];
     [dagLabel_Desc setFragmentFunction:DAGLabelFragmentFunc];
-    [dagLabel_Desc setDepthAttachmentPixelFormat:MTLPixelFormatDepth16Unorm];
+    [dagLabel_Desc setDepthAttachmentPixelFormat:kViewDepthFormat];
     [dagLabel_Desc setRasterSampleCount:sampleCount];
     predefinedRenderPipelineState[7] = [metalDevice newRenderPipelineStateWithDescriptor:dagLabel_Desc error:&error];
     
@@ -11322,7 +11325,7 @@ struct Assets {
     Custom_Desc.vertexDescriptor                = basicVertexDesc;
     Custom_Desc.vertexFunction                  = CustomVertexFunc;
     Custom_Desc.fragmentFunction                = CustomFragmentFunc;
-    Custom_Desc.depthAttachmentPixelFormat      = MTLPixelFormatDepth16Unorm;
+    Custom_Desc.depthAttachmentPixelFormat      = kViewDepthFormat;
     Custom_Desc.rasterSampleCount               = sampleCount;
 
     NSError *error = nil;
@@ -12796,6 +12799,10 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 #include "AI/RangeProjection.h"   // SalsaNext (MLX), macOS only
 #include "AI/KittiPipeline.cpp"    // kitti::Pipeline: the same pipeline on matrix (MLX), macOS only
 #include "Projects/NetworkAnalyzer.mm"   // CoreWLAN, macOS only
+#if !TARGET_OS_IPHONE
+#define RENDERER_NAMESPACED   // the Objective-C Renderer above has the name: the new one is render::Renderer
+#include "renderer/renderer.h"
+#endif
 
 @interface Intelligence : NSObject
 {
@@ -12884,11 +12891,20 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
 -(void) bug_test;
 - (void) gravity_sim;
 
+#if !TARGET_OS_IPHONE
+@property (nonatomic, readonly) MTKView* rendererView;   // the new Renderer's view (renderer/renderer.h), made on first use
+- (void) renderer_demo;
+#endif
 @property (nonatomic, strong) NSMutableArray *activeTimers;
 @end
 
 @implementation Intelligence
 
+#if !TARGET_OS_IPHONE
+{
+    render::Renderer _renderer;   // empty until rendererView
+}
+#endif
 @synthesize pRender = pRender;
 
 - (void)attachToGCDQueue:(void (^)(void))block withFPS:(float)fps {
@@ -12950,7 +12966,7 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
     [_view1 setClearDepth:1.0];
     [_view1 setPreferredFramesPerSecond:120];
     [_view1 setFramebufferOnly: false];
-    [_view1 setDepthStencilPixelFormat:MTLPixelFormatDepth16Unorm];
+    [_view1 setDepthStencilPixelFormat:kViewDepthFormat];
     [_view1 setSampleCount:4];
     
     _view2 = [[MyMetalView alloc] initWithFrame:frameView1 device:metalDevice];
@@ -12959,7 +12975,7 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
     [_view2 setClearDepth:1.0];
     [_view2 setPreferredFramesPerSecond:30];
     [_view2 setFramebufferOnly: false];
-    [_view2 setDepthStencilPixelFormat:MTLPixelFormatDepth16Unorm];
+    [_view2 setDepthStencilPixelFormat:kViewDepthFormat];
     [_view2 setSampleCount:4];
     
     pRender = [[Renderer alloc] initWithDevice:metalDevice :frameView1.size.width :frameView1.size.height :4];
@@ -14074,6 +14090,70 @@ int hand_tracking(cv::Mat& camera_frame, cv::Mat& outMat, float* landmarks, int&
     matrix Y = matrix::sin(X * (2.0f * (float)M_PI)) + matrix::randn({N}) * 0.15f;
 
     // The model: params = {W1 [1,H], b1 [H], W2 [H,H], b2 [H], W3 [H,1], b3 [1]}
+#if !TARGET_OS_IPHONE
+- (MTKView*)rendererView {
+    if (!_renderer.impl) _renderer = render::Renderer::create();
+    return _renderer.view();
+}
+
+// The new Renderer (renderer/renderer.h) in the app, drawing into its own MTKView (3D_Editor.swift
+// shows rendererView): a lit sphere ringed by glowing points (left) and a travelling sine (right).
+// The toggles switch the glow between additive and alpha blending and the depth buffer between
+// 32 and 16 bits, both through the Renderer's pipeline cache.
+-(void) renderer_demo {
+    [self rendererView];
+    std::shared_ptr<Viewer> scene;
+    std::shared_ptr<GraphViewer> graph;
+    std::tie(scene, graph) = _renderer.subplots<Viewer, GraphViewer>();
+
+    scene->camera->lookAt(simd_make_float3(3.4f, 2.6f, -4.5f), simd_make_float3(0, 0, 0));   // room for the ring
+    scene->lights = {Light::directional(simd_make_float3(-0.5f, -0.6f, 1.0f), 1.0f)};
+    auto ball = scene->add(SphereController("ball"));
+    ball.node->material.colors = matrix{1.0f, 0.45f, 0.15f, 1.0f};
+    ball.node->material.shading = Shading::Lit;
+
+    const size_m N = 256;
+    matrix angles = matrix::linespace(0.0f, 2.0f * (float)M_PI, N);
+    matrix::eval(angles);
+    matrix::detach(angles);
+    auto ring_at = [angles](float t) {   // [N, 3]: a wavy ring around the sphere, turned by t
+        matrix a = angles + t;
+        matrix p = matrix::stack({matrix::cos(a) * 1.6f, matrix::sin(a * 6.0f) * 0.12f, matrix::sin(a) * 1.6f}, -1);
+        matrix::eval(p);
+        matrix::detach(p);
+        return p;
+    };
+    matrix glow = matrix{0.2f, 0.6f, 1.0f, 0.8f};
+    __block PointCloudController ring = scene->points(ring_at(0.0f), glow, 24.0f);
+    ring.node->material.blend = render::Blend::Additive;
+    ring.node->material.depth_write = false;
+
+    matrix x = matrix::linespace(0.0f, 4.0f * (float)M_PI, 400);
+    matrix::eval(x);
+    matrix::detach(x);
+    __block LineController wave = graph->plot(x, matrix::sin(x), simd_make_float4(1.0f, 0.8f, 0.3f, 1.0f));
+
+    GeoNodeImpl ring_node = ring.node;
+    [self.appletPanel addToggleWithTitle:@"Additive glow" value:YES onChange:^(BOOL on) {
+        ring_node->material.blend = on ? render::Blend::Additive : render::Blend::Alpha;
+    }];
+    [self.appletPanel addToggleWithTitle:@"32-bit depth" value:YES onChange:^(BOOL on) {
+        self->_renderer.set_depth_format(on ? render::DepthFormat::Float32 : render::DepthFormat::Unorm16);
+    }];
+
+    dispatch_queue_t queue = dispatch_queue_create("com.engine.renderer_demo", DISPATCH_QUEUE_SERIAL);
+    __block float t = 0;
+    [self attachToGCDQueue:^{
+        t += 1.0f / 60.0f;
+        ring.update(ring_at(t), glow);
+        matrix y = matrix::sin(x - t * 2.0f);
+        matrix::eval(y);
+        matrix::detach(y);
+        wave.update(x, y);
+    } withFPS:60 onQueue:queue];
+}
+#endif
+
     // x [N] -> y [N]
     auto forward = [](std::vector<matrix> params, matrix x) {
         matrix h = x.unsqueeze(-1);                               // [N, 1]

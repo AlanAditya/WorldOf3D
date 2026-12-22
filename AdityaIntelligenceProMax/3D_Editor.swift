@@ -222,14 +222,16 @@ struct _3D_Editor: View {
         HSplitView {
 //            MTKViewWrapper(intel: inteligence, viewNo: 2)
 //                .layoutPriority(1)
-            MTKViewWrapper(intel: inteligence, viewNo: 1)
+            // renderer_demo draws into the new Renderer's own view; the other applets use view1:
+            // MTKViewWrapper(intel: inteligence, viewNo: 1)
+            NStoSwift(nsView: inteligence.rendererView)
                 .appletToolbar(inteligence.appletToolbar)
                 .layoutPriority(1)
                 .onAppear {
                     guard !Self.hasAppeared else { return }
                     Self.hasAppeared = true
                     print("BBBB")
-                    inteligence.gravity_sim()   // kitti_replay(): the standard (std::vector) one
+                    inteligence.renderer_demo()   // was gravity_sim(); kitti_replay(): the standard (std::vector) one
                 }
             VSplitView {
                 
